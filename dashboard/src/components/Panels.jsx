@@ -66,7 +66,7 @@ export function OutdoorPanel({ telemetry: t }) {
       </div>
       <div className="outdoor-reading">
         <span>
-          초미세먼지 <small>PM2.5</small>
+          미세먼지 <small>PM2.5</small>
         </span>
         <strong>
           {fmtNum(pm, 1)}

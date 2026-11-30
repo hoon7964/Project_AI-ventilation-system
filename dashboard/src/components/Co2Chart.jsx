@@ -9,14 +9,17 @@ ChartJS.defaults.font.family = "'Noto Sans KR', -apple-system, BlinkMacSystemFon
 const C = {
   measured: '#4b80e4',
   measuredFill: 'rgba(73,128,230,0.06)',
-  predicted: '#8ba8e7',
+  closed: '#7f9fe6', // AI: 닫아 두면
+  band: 'rgba(127,159,230,0.14)', // AI 예측 범위
+  open: '#3f9a7d', // AI: 지금 열면
   threshold: '#dfb67b',
+  target: '#9fcbb8',
   forecastBg: '#f5f8ff',
   grid: '#edf1f6',
   tick: '#6f7f98',
 }
 
-// 예측 구간 배경 (마지막 실측 ~ 끝)
+// 예측 구간 배경 (예측 시작 ~ 끝)
 const forecastShade = {
   id: 'forecastShade',
   beforeDatasetsDraw(chart, _args, opts) {
@@ -31,10 +34,14 @@ const forecastShade = {
   },
 }
 
+const HIDDEN = new Set(['band-lo', 'band-hi', 'threshold', 'target'])
+
 /**
- * readings: [{ts, co2_ppm}] (오래된 순), forecast: [{t, ppm, min}], threshold: ppm, rangeMs: 보이는 기간
+ * readings: [{ts, co2_ppm}] (오래된 순)
+ * prediction: normalizePrediction() 결과 (없으면 예측선 없이)
+ * showOpen: '지금 열면' 예측선도 그릴지
  */
-export default function Co2Chart({ readings, latestTelemetry, forecast = [], threshold = 1000, rangeMs, height = 210 }) {
+export default function Co2Chart({ readings, latestTelemetry, prediction, showOpen = false, threshold = 1000, target = 800, rangeMs, height = 210 }) {
   const pts = (readings || [])
     .map((r) => ({ x: Date.parse(r.ts), y: Number(r.co2_ppm) }))
     .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
@@ -45,52 +52,113 @@ export default function Co2Chart({ readings, latestTelemetry, forecast = [], thr
   }
   pts.sort((a, b) => a.x - b.x)
 
-  const now = Date.now()
-  const last = pts[pts.length - 1]
-  const fc = last ? forecast : []
-  const xMin = now - rangeMs
-  const xMax = Math.max(now, ...fc.map((p) => p.t)) + 30e3
-  const ys = [...pts.map((p) => p.y), ...fc.map((p) => p.ppm), threshold + 200]
-  const yMax = Math.ceil(Math.max(...ys) / 200) * 200
+  const pr = prediction && prediction.closed?.length ? prediction : null
+  const closed = pr ? pr.closed : []
+  const open = pr && showOpen ? pr.open : []
+  // 예측의 출발점: 모델이 계산한 시각의 CO2 (없으면 마지막 측정점)
+  const origin = pr
+    ? { x: pr.baseTs, y: Number.isFinite(pr.observedCo2) ? pr.observedCo2 : pts.length ? pts[pts.length - 1].y : closed[0].ppm }
+    : null
+  const withOrigin = (arr, key) => (origin ? [{ x: origin.x, y: origin.y }, ...arr.map((p) => ({ x: p.t, y: p[key] }))] : [])
+  const hasBand = closed.some((p) => Number.isFinite(p.lo) && Number.isFinite(p.hi))
 
-  const data = {
-    datasets: [
-      {
-        label: '측정',
-        data: pts,
-        borderColor: C.measured,
-        backgroundColor: C.measuredFill,
-        fill: 'start',
-        borderWidth: 2.4,
-        pointRadius: 0,
-        pointHoverRadius: 4,
-        tension: 0.25,
-      },
-      {
-        label: 'AI 예측',
-        data: fc.length ? [last, ...fc.map((p) => ({ x: p.t, y: p.ppm }))] : [],
-        borderColor: C.predicted,
-        backgroundColor: '#fff',
-        borderWidth: 2.2,
-        borderDash: [5, 5],
-        pointRadius: (ctx) => (ctx.dataIndex === 0 ? 0 : 4),
-        pointBorderWidth: 2,
-        pointHoverRadius: 5,
-      },
-      {
-        label: '환기 기준',
-        data: [
-          { x: xMin, y: threshold },
-          { x: xMax, y: threshold },
-        ],
-        borderColor: C.threshold,
-        borderWidth: 1.2,
-        borderDash: [5, 5],
-        pointRadius: 0,
-        pointHoverRadius: 0,
-      },
-    ],
-  }
+  const now = Date.now()
+  const xMin = now - rangeMs
+  const xMax = Math.max(now, ...closed.map((p) => p.t), ...open.map((p) => p.t)) + 30e3
+  const ys = [...pts.map((p) => p.y), ...closed.map((p) => (hasBand ? p.hi : p.ppm)), ...open.map((p) => p.ppm), threshold + 200]
+  const yMax = Math.ceil(Math.max(...ys.filter(Number.isFinite)) / 200) * 200
+  const yMinData = Math.min(400, ...closed.map((p) => p.lo).filter(Number.isFinite), ...open.map((p) => p.ppm))
+  const yMin = Math.floor(yMinData / 200) * 200
+
+  const datasets = [
+    {
+      id: 'measured',
+      label: '측정',
+      data: pts,
+      borderColor: C.measured,
+      backgroundColor: C.measuredFill,
+      fill: 'start',
+      borderWidth: 2.4,
+      pointRadius: 0,
+      pointHoverRadius: 4,
+      tension: 0.25,
+    },
+    {
+      id: 'band-lo',
+      label: '예측 범위 하한',
+      data: hasBand ? withOrigin(closed, 'lo') : [],
+      borderWidth: 0,
+      pointRadius: 0,
+      pointHoverRadius: 0,
+      fill: false,
+      tension: 0.25,
+    },
+    {
+      id: 'band-hi',
+      label: '예측 범위 상한',
+      data: hasBand ? withOrigin(closed, 'hi') : [],
+      borderWidth: 0,
+      pointRadius: 0,
+      pointHoverRadius: 0,
+      backgroundColor: C.band,
+      fill: '-1', // 하한과의 사이를 칠함
+      tension: 0.25,
+    },
+    {
+      id: 'closed',
+      label: 'AI 예측 · 닫아 두면',
+      data: withOrigin(closed, 'ppm'),
+      borderColor: C.closed,
+      backgroundColor: '#fff',
+      borderWidth: 2.2,
+      borderDash: [5, 5],
+      pointRadius: (ctx) => (ctx.dataIndex === 0 ? 0 : 3.5),
+      pointBorderWidth: 2,
+      pointHoverRadius: 5,
+      tension: 0.25,
+    },
+    {
+      id: 'open',
+      label: 'AI 예측 · 지금 열면',
+      data: open.length ? withOrigin(open, 'ppm') : [],
+      borderColor: C.open,
+      backgroundColor: '#fff',
+      borderWidth: 2.2,
+      borderDash: [2, 4],
+      pointRadius: (ctx) => (ctx.dataIndex === 0 ? 0 : 3),
+      pointBorderWidth: 2,
+      pointHoverRadius: 5,
+      tension: 0.25,
+    },
+    {
+      id: 'threshold',
+      label: '환기 기준',
+      data: [
+        { x: xMin, y: threshold },
+        { x: xMax, y: threshold },
+      ],
+      borderColor: C.threshold,
+      borderWidth: 1.2,
+      borderDash: [5, 5],
+      pointRadius: 0,
+      pointHoverRadius: 0,
+    },
+    {
+      id: 'target',
+      label: '목표',
+      data: open.length
+        ? [
+            { x: xMin, y: target },
+            { x: xMax, y: target },
+          ]
+        : [],
+      borderColor: C.target,
+      borderWidth: 1.2,
+      borderDash: [2, 4],
+      pointRadius: 0,
+      pointHoverRadius: 0,
+    },
+  ]
 
   const options = {
     responsive: true,
@@ -108,16 +176,16 @@ export default function Co2Chart({ readings, latestTelemetry, forecast = [], thr
         ticks: { color: C.tick, font: { size: 12 }, maxTicksLimit: 7, callback: (v) => fmtHM(v) },
       },
       y: {
-        min: 400,
+        min: yMin,
         max: yMax,
         grid: { color: C.grid },
         border: { display: false },
-        ticks: { color: C.tick, font: { size: 12 }, stepSize: Math.max(200, Math.ceil((yMax - 400) / 5 / 200) * 200) },
+        ticks: { color: C.tick, font: { size: 12 }, stepSize: Math.max(200, Math.ceil((yMax - yMin) / 5 / 200) * 200) },
       },
     },
     plugins: {
       legend: { display: false }, // 범례는 위쪽 HTML 로 표시
-      forecastShade: { from: fc.length ? last.x : null },
+      forecastShade: { from: origin ? origin.x : null },
       tooltip: {
         backgroundColor: '#fff',
         titleColor: '#26344b',
@@ -129,38 +197,67 @@ export default function Co2Chart({ readings, latestTelemetry, forecast = [], thr
         bodyFont: { size: 13 },
         boxPadding: 4,
         cornerRadius: 8,
-        filter: (item) => item.datasetIndex !== 2 && !(item.datasetIndex === 1 && item.dataIndex === 0),
+        filter: (item) => !HIDDEN.has(item.dataset.id) && !(item.dataset.id !== 'measured' && item.dataIndex === 0),
         callbacks: {
           title: (items) => (items.length ? fmtTime(items[0].parsed.x) : ''),
-          label: (item) => ` ${item.dataset.label} ${fmtNum(item.parsed.y)} ppm`,
+          label: (item) => {
+            let text = ` ${item.dataset.label} ${fmtNum(item.parsed.y)} ppm`
+            if (item.dataset.id === 'closed' && hasBand) {
+              const p = closed[item.dataIndex - 1]
+              if (p && Number.isFinite(p.lo)) text += ` (범위 ${fmtNum(p.lo)}~${fmtNum(p.hi)})`
+            }
+            return text
+          },
         },
       },
     },
   }
 
-  const label = `CO2 그래프: 최근 ${pts.length}개 측정, 마지막 ${last ? fmtNum(last.y) : '-'} ppm, 환기 기준 ${fmtNum(threshold)} ppm`
+  const label = `CO2 그래프: 최근 측정 ${pts.length}개, 마지막 ${pts.length ? fmtNum(pts[pts.length - 1].y) : '-'} ppm${
+    closed.length ? `, AI 예측 15분 뒤 ${fmtNum(closed[closed.length - 1].ppm)} ppm` : ''
+  }, 환기 기준 ${fmtNum(threshold)} ppm`
   return (
     <div className="chart-wrap" style={{ height }} role="img" aria-label={label}>
-      <Line data={data} options={options} plugins={[forecastShade]} />
+      <Line data={{ datasets }} options={options} plugins={[forecastShade]} />
     </div>
   )
 }
 
-export function ChartLegend({ note = '단위: ppm' }) {
+export function ChartLegend({ note = '단위: ppm', prediction = false, band = false, open = false }) {
   return (
     <div className="chart-legend">
       <span>
         <i className="line measured" />
         측정
       </span>
-      <span>
-        <i className="line predicted" />
-        AI 예측
-      </span>
+      {prediction && (
+        <span>
+          <i className="line predicted" />
+          AI · 닫아 두면
+        </span>
+      )}
+      {band && (
+        <span>
+          <i className="swatch band" />
+          예측 범위
+        </span>
+      )}
+      {open && (
+        <span>
+          <i className="line open" />
+          AI · 지금 열면
+        </span>
+      )}
       <span>
         <i className="line threshold" />
         환기 기준
       </span>
+      {open && (
+        <span>
+          <i className="line target" />
+          목표
+        </span>
+      )}
       <small>{note}</small>
     </div>
   )

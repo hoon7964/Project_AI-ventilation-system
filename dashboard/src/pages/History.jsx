@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Icon from '../Icon.jsx'
-import { Badge } from '../ui.jsx'
 import { getHistory } from '../api.js'
-import { buildEvents, fmtNum, fmtTime } from '../format.js'
+import { buildEvents, fmtNum, fmtTime, normalizeTelemetry } from '../format.js'
 import Co2Chart, { ChartLegend } from '../components/Co2Chart.jsx'
 import { EventItem } from '../components/Panels.jsx'
 
@@ -27,7 +26,7 @@ export default function History({ settings, now, latest }) {
         getHistory('actuator', from.toISOString(), to.toISOString(), 3),
         getHistory('recommendations', from.toISOString(), to.toISOString(), 3),
       ])
-      setRows(r)
+      setRows(r.map(normalizeTelemetry))
       setEvents(buildEvents(a, c))
       setError(null)
     } catch (e) {
@@ -70,7 +69,7 @@ export default function History({ settings, now, latest }) {
   return (
     <section className="panel history-panel">
       <div className="panel-head">
-        <h2>실험 데이터</h2>
+        <h2>측정 기록</h2>
         <button className="button secondary compact" onClick={exportCsv} disabled={tab === 'readings' ? !rows.length : !events.length}>
           <Icon name="download" size={16} />
           CSV 내보내기
@@ -115,7 +114,6 @@ export default function History({ settings, now, latest }) {
                   <th>습도 (%)</th>
                   <th>인원</th>
                   <th>바깥 PM2.5</th>
-                  <th>실험</th>
                 </tr>
               </thead>
               <tbody>
@@ -128,12 +126,11 @@ export default function History({ settings, now, latest }) {
                     <td>{fmtNum(r.humidity_pct)}</td>
                     <td>{fmtNum(r.occupancy)}</td>
                     <td>{fmtNum(r.outdoor_pm25_ugm3, 1)}</td>
-                    <td>{r.run_id && r.run_id !== 'NONE' ? <Badge tone="green">{r.run_id}</Badge> : <span className="muted">-</span>}</td>
                   </tr>
                 ))}
                 {!shown.length && (
                   <tr>
-                    <td colSpan={8} className="muted">
+                    <td colSpan={7} className="muted">
                       {loading ? '불러오는 중…' : '이 기간에 측정값이 없어요.'}
                     </td>
                   </tr>

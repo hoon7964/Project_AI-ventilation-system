@@ -2,40 +2,57 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from '../Icon.jsx'
 import { Badge, Toggle } from '../ui.jsx'
 import { getCommand, postActuator, putSettings } from '../api.js'
-import { fmtAgo, fmtDuration, fmtHM, fmtNum, pmGrade, REASON_TEXT, RESULT_TEXT, runStart } from '../format.js'
+import { crossingSec, fallingSec, fmtAgo, fmtDuration, fmtHM, fmtNum, pmGrade, RESULT_TEXT, WARNING_TEXT } from '../format.js'
 
-// ───────── AI 환기 추천 (파이가 보낸 recommendation 그대로 표시) ─────────
-function viewRec(rec, online, now) {
-  if (!rec) {
+// ───────── AI 환기 추천 (SAD 형식·팀 모델 형식 모두 normalizeRec 으로 맞춘 값) ─────────
+function viewRec(r, online, now) {
+  if (!r) {
     return { tone: 'green', badge: '추천 대기', title: '아직 받은 추천이 없어요', desc: '파이가 환기 시점을 판단하면 여기에 표시돼요.' }
   }
-  const reason = REASON_TEXT[rec.reason_code] || rec.reason_code || ''
   if (!online) {
-    return { tone: 'gray', badge: '연결 대기', title: '장치의 연결을 기다리고 있어요', desc: `마지막으로 받은 추천이에요. ${reason}` }
+    return { tone: 'gray', badge: '연결 대기', title: '장치의 연결을 기다리고 있어요', desc: `마지막으로 받은 추천이에요. ${r.text}` }
   }
-  if (rec.reason_code === 'PM_VERY_BAD_HOLD') {
-    return { tone: 'amber', badge: '환기 보류', title: '지금은 환기를 잠시 미뤄요', desc: '바깥 미세먼지가 매우 나빠요. 바깥 공기가 나아지면 다시 판단해요.' }
-  }
-  if (!rec.need_vent) {
-    return { tone: 'green', badge: '쾌적해요', title: '지금은 좋은 공기를 유지해요', desc: '당장 환기가 필요하지 않다고 판단했어요.' }
-  }
-  const start = Date.parse(rec.start_ts)
-  const end = start + Number(rec.duration_sec || 0) * 1000
-  if (Number.isFinite(start) && now > end + 60e3) {
-    return { tone: 'gray', badge: '지난 추천', title: '최근 추천한 환기 시간이 지났어요', desc: `${reason}. 새 추천이 오면 바로 바뀌어요.` }
-  }
-  if (rec.reason_code === 'PM_BAD_SPLIT') {
-    return { tone: 'blue', badge: '나눠서 환기', title: '짧게 나누어 환기해 주세요', desc: '바깥 미세먼지가 높아 짧게 환기하고, 닫은 뒤 상태를 다시 확인해요.' }
-  }
-  if (Number.isFinite(start) && start > now) {
-    const mins = Math.ceil((start - now) / 60000)
-    return { tone: 'blue', badge: '미리 준비해요', title: `${mins}분 후, 환기를 시작해요`, desc: `${reason}. 기준을 넘기 전에 미리 환기를 준비해요.` }
-  }
-  return {
-    tone: rec.reason_code === 'CO2_OVERRIDE' ? 'amber' : 'blue',
-    badge: '지금 환기',
-    title: '지금, 공기를 바꿀 시간이에요',
-    desc: `${reason}.`,
+  const start = r.start
+  const end = Number.isFinite(start) && r.durationSec ? start + Number(r.durationSec) * 1000 : NaN
+  switch (r.kind) {
+    case 'SCHEDULED': {
+      const mins = Number.isFinite(start) ? Math.max(1, Math.ceil((start - now) / 60000)) : null
+      if (Number.isFinite(start) && start <= now) {
+        return { tone: 'blue', badge: 'AI 예약', title: '지금, 공기를 바꿀 시간이에요', desc: 'AI가 예측한 시점이 되었어요. 열 때 환기 시간을 다시 계산해요.' }
+      }
+      return { tone: 'blue', badge: 'AI 예약', title: `${mins ?? '잠시'}분 후, 환기를 시작해요`, desc: `${r.text}. 기준을 넘기 1분 전에 미리 열어요.` }
+    }
+    case 'KEEP_OPEN':
+      return {
+        tone: 'blue',
+        badge: '환기 중',
+        title: r.remainingSec ? `환기 중 · ${fmtDuration(r.remainingSec)} 남았어요` : '환기하고 있어요',
+        desc: `${r.text}.`,
+      }
+    case 'CLOSE':
+      return { tone: 'gray', badge: '닫기', title: '창문을 닫을 때예요', desc: `${r.text}.` }
+    case 'HOLD':
+      if (/PM|PRECIP|STALE|COOLDOWN/.test(r.code)) {
+        return { tone: 'amber', badge: '환기 보류', title: '지금은 환기를 잠시 미뤄요', desc: `${r.text}.` }
+      }
+      if (/INVALID|ORDER|READING/.test(r.code)) {
+        return { tone: 'gray', badge: '확인 중', title: '센서 값을 확인하고 있어요', desc: `${r.text}.` }
+      }
+      return { tone: 'green', badge: '쾌적해요', title: '지금은 좋은 공기를 유지해요', desc: `${r.text}.` }
+    default: {
+      // OPEN
+      if (Number.isFinite(end) && now > end + 60e3) {
+        return { tone: 'gray', badge: '지난 추천', title: '최근 추천한 환기 시간이 지났어요', desc: `${r.text}. 새 추천이 오면 바로 바뀌어요.` }
+      }
+      if (r.code === 'PM_BAD_SPLIT' || r.code === 'SPLIT_VENTILATION') {
+        return { tone: 'blue', badge: '나눠서 환기', title: '짧게 나누어 환기해 주세요', desc: `${r.text}.` }
+      }
+      if (Number.isFinite(start) && start > now + 30e3) {
+        return { tone: 'blue', badge: '미리 준비해요', title: `${Math.ceil((start - now) / 60000)}분 후, 환기를 시작해요`, desc: `${r.text}.` }
+      }
+      const urgent = /OVERRIDE|PROTECTION|2000/.test(r.code)
+      return { tone: urgent ? 'amber' : 'blue', badge: urgent ? '바로 환기' : '지금 환기', title: '지금, 공기를 바꿀 시간이에요', desc: `${r.text}.` }
+    }
   }
 }
 
@@ -69,12 +86,62 @@ function WindowArt() {
   )
 }
 
-export function RecommendationCard({ rec, online, now, forecast, telemetry }) {
-  const v = viewRec(rec, online, now)
-  const start = rec ? Date.parse(rec.start_ts) : NaN
-  const startText = !rec || !Number.isFinite(start) ? '—' : start > now ? `${Math.ceil((start - now) / 60000)}분 후` : now - start < 60e3 ? '지금' : fmtHM(start)
-  const p10 = forecast.find((p) => p.min === 10)
+// 파이는 '지금은 괜찮다(HOLD)' 인데 AI 예측은 곧 기준을 넘는다고 할 때, 카드에 참고값으로 보여 준다
+function aiHint(r, v, online, prediction, threshold, target, co2, now) {
+  if (!online || !prediction?.closed?.length) return null
+  const calmHold = !r || (r.kind === 'HOLD' && v.tone === 'green')
+  if (!calmHold) return null
+  const start = Number.isFinite(prediction.observedCo2) ? prediction.observedCo2 : co2
+  const eta = Number.isFinite(prediction.thresholdEta) ? prediction.thresholdEta : crossingSec(start, prediction.closed, threshold)
+  if (eta === null || !Number.isFinite(eta)) return null
+  const at = prediction.baseTs + eta * 1000
+  const mins = Math.max(0, Math.round((at - now) / 60000))
+  const need = Number.isFinite(prediction.targetEta)
+    ? prediction.targetEta
+    : prediction.open?.length
+      ? fallingSec(Math.max(start, threshold), prediction.open, target)
+      : null
+  return { mins, at, need }
+}
+
+export function RecommendationCard({ rec: r, online, now, prediction, telemetry, threshold = 1000, target = 800 }) {
+  let v = viewRec(r, online, now)
+  const co2 = Number(telemetry?.co2_ppm)
+  const hint = aiHint(r, v, online, prediction, threshold, target, co2, now)
+  if (hint) {
+    v = {
+      tone: 'amber',
+      badge: '곧 환기 필요 · AI 예측',
+      title: hint.mins <= 0 ? 'AI는 지금 기준을 넘었다고 봐요' : `약 ${hint.mins}분 뒤 기준을 넘을 것 같아요`,
+      desc: `AI는 곧 환기 기준(${fmtNum(threshold)}ppm)을 넘을 것으로 예측했어요. 다만 파이는 아직 창문을 열지 않아요.`,
+    }
+  }
+  const start = r ? r.start : NaN
+  const startText = hint
+    ? hint.mins <= 0
+      ? '지금'
+      : `약 ${hint.mins}분 뒤`
+    : !r || !Number.isFinite(start) || r.kind === 'HOLD' || r.kind === 'CLOSE'
+      ? '—'
+      : start > now + 30e3
+        ? `${Math.ceil((start - now) / 60000)}분 후`
+        : now - start < 90e3
+          ? '지금'
+          : fmtHM(start)
+  const durText = hint
+    ? Number.isFinite(hint.need) && hint.need > 0
+      ? `약 ${fmtDuration(Math.ceil(hint.need))}`
+      : '—'
+    : r?.kind === 'KEEP_OPEN' && r.remainingSec
+      ? `${fmtDuration(r.remainingSec)} 남음`
+      : r?.durationSec
+        ? fmtDuration(r.durationSec)
+        : r?.kind === 'SCHEDULED'
+          ? '열 때 계산'
+          : '—'
+  const p10 = prediction?.closed?.find((p) => Math.round(p.min) === 10)
   const pm = pmGrade(telemetry?.outdoor_pm25_ugm3)
+  const method = r?.method === 'LEARNED_OPEN_CURVE' ? 'AI 예측으로 시간 계산' : r?.method === 'PHYSICS_FALLBACK' ? '물리식으로 시간 계산' : null
   return (
     <section className={`recommendation rec-${v.tone}`}>
       <div className="rec-top">
@@ -90,15 +157,43 @@ export function RecommendationCard({ rec, online, now, forecast, telemetry }) {
           <p>{v.desc}</p>
           <div className="recommend-numbers">
             <div>
-              <small>권장 시작</small>
+              <small>
+                {hint ? 'AI 예상 기준 도달' : '권장 시작'}
+                {hint && <em className="ref-tag">참고</em>}
+              </small>
               <strong>{startText}</strong>
             </div>
             <span />
             <div>
-              <small>권장 환기 시간</small>
-              <strong>{rec?.duration_sec ? fmtDuration(rec.duration_sec) : '—'}</strong>
+              <small>
+                {hint ? '열면 필요한 시간' : '권장 환기 시간'}
+                {hint && <em className="ref-tag">참고</em>}
+              </small>
+              <strong>{durText}</strong>
             </div>
           </div>
+          {(method || r?.targetMayNotBeReached || r?.warnings?.length > 0) && (
+            <div className="rec-method">
+              {method && (
+                <span>
+                  <Icon name={r.method === 'LEARNED_OPEN_CURVE' ? 'sparkles' : 'sliders-horizontal'} size={13} />
+                  {method}
+                </span>
+              )}
+              {r?.warnings?.map((w) => (
+                <span key={w} className="note">
+                  <Icon name="info" size={13} />
+                  {WARNING_TEXT[w] || w}
+                </span>
+              ))}
+              {r?.targetMayNotBeReached && (
+                <span className="warn">
+                  <Icon name="triangle-alert" size={13} />
+                  최대 시간 안에 목표에 못 미칠 수 있어요
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <WindowArt />
       </div>
@@ -113,7 +208,7 @@ export function RecommendationCard({ rec, online, now, forecast, telemetry }) {
         </span>
         <span className="rec-age">
           <Icon name="clock-3" size={14} />
-          {rec ? `${fmtAgo(rec.ts, now)} 받음` : '-'}
+          {r?.ts ? `${fmtAgo(r.ts, now)} 받음` : '-'}
         </span>
       </div>
     </section>
@@ -271,45 +366,5 @@ export function WindowPanel({ actuator, online, settings, canControl, recDuratio
       </div>
       <p className={`control-caption ${cmd.phase === 'timeout' || cmd.phase === 'error' ? 'caption-alert' : captionClass}`}>{caption}</p>
     </section>
-  )
-}
-
-// ───────── 실험 배너 (누르면 실험 화면으로) ─────────
-export function ExperimentBanner({ settings, now, onOpen }) {
-  const eff = settings?.effective || {}
-  const runId = eff.run_id && eff.run_id !== 'NONE' ? eff.run_id : null
-  const started = runStart(runId)
-  const sc = eff.scenario
-  const occ = eff.occupancy_set
-  const mins = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 60000)) : null
-  return (
-    <button className={`exp-banner ${runId ? 'running' : ''}`} onClick={onOpen}>
-      <span className="exp-icon">
-        <Icon name="flask-conical" size={22} />
-      </span>
-      <span className="exp-text">
-        <span className="exp-title">
-          {runId ? '실험 진행 중' : '실험 · 시나리오'}
-          {runId ? (
-            <span className="badge green">
-              <i />
-              {mins !== null ? `${mins}분째` : 'RUNNING'}
-            </span>
-          ) : (
-            <span className="badge gray">대기</span>
-          )}
-        </span>
-        <span className="exp-sub">
-          {runId ? `${runId} · 시작 ${fmtHM(started)}` : '실험 회차 시작·종료, 바깥 공기 시나리오, 인원 설정'}
-          {' · '}
-          {sc ? `시나리오 PM2.5 ${sc.pm25} · ${sc.temp}℃ · ${sc.occupancy}명` : '시나리오 없음'}
-          {occ !== null && occ !== undefined ? ` · 인원 고정 ${occ}명` : ''}
-        </span>
-      </span>
-      <span className="exp-go">
-        실험 열기
-        <Icon name="arrow-right" size={15} />
-      </span>
-    </button>
   )
 }

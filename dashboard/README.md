@@ -11,10 +11,10 @@ npm run dev                 -> http://localhost:5173
 ```
 
 ## 화면 (주소 뒤 #으로 이동)
-- #dashboard  : 실험 배너(누르면 실험 화면), 측정 카드 4개 + 추세선, AI 환기 추천, 환기 창문(열기/닫기·자동 환기),
+- #dashboard  : 측정 카드 4개 + 추세선, AI 환기 추천, 환기 창문(열기/닫기·자동 환기),
                 CO2 그래프(측정·예측·기준선) + 5/10/15분 예측, 창밖의 공기, 최근 기록, 장치 상태
 - #history    : 센서 측정 그래프·표 / 환기·추천 기록, 1·6·24시간, CSV 내보내기
-- #experiment : 실험 회차 시작·종료(run_id), 인원 고정, 바깥 공기 시나리오(프리셋 6개 + 직접 입력)
+
 - #settings   : 환기 기준(Shadow desired) 저장, 파이 보고값, 장치 정보, 보호 규칙
 
 ## 데이터
@@ -26,3 +26,12 @@ npm run dev                 -> http://localhost:5173
 ## 주의
 - 로그인(Cognito) 전까지 API 주소와 화면 주소를 공개하지 않는다.
 - 빌드하면 VITE_API_URL 이 JS 안에 들어간다 -> 배포(S3+CloudFront)는 Cognito 이후.
+
+## AI 예측 표시 (v1.2~)
+- `vent/{id}/prediction` 에 팀 모델(ventilation_model.py) 의 `prediction` 을 공통 필드와 함께 보내면 표시된다.
+  { schema_version, ts, msg_id, seq, run_id, status, base_ts, curves:{closed, open}, threshold_eta_sec, target_eta_sec, target_status, model_version, training_source, ... }
+  파이 팀 변환 형식 { horizons: [{min, co2_ppm}], curve_status, training_source } 도 읽는다.
+  update() 결과를 통째로 { ..., prediction, recommendation } 로 보내도 읽는다.
+- 닫아 두면(1~15분)·지금 열면(10초~10분) 예측선, 검증 오차 90% 범위, 기준 도달 시각, 목표 도달 시간, 모델 버전·학습 데이터 출처
+- 추천: SAD 형식(need_vent, start_ts, reason_code)과 모델 형식(action, start_at, reason_codes, duration_method) 모두 표시
+- 측정값 이름: pm25_ugm3/occupancy 와 indoor_pm25_ugm3/occupancy_count 모두 표시

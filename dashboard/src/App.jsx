@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { API_URL, DEVICE_ID, getHistory, getLatest, getSettings } from './api.js'
-import { buildEvents, fmtDateLong, fmtAgo } from './format.js'
+import { buildEvents, fmtDateLong, fmtAgo, normalizeTelemetry } from './format.js'
 import Icon from './Icon.jsx'
 import { Toast } from './ui.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import History from './pages/History.jsx'
-import Experiment from './pages/Experiment.jsx'
 import Settings from './pages/Settings.jsx'
 
 const LATEST_EVERY_MS = 5000 // SAD: 화면 15초 이내
@@ -19,13 +18,11 @@ const ROLE = 'ADMIN'
 const NAV = [
   ['dashboard', 'layout-dashboard', '대시보드'],
   ['history', 'chart-no-axes-combined', '측정 이력'],
-  ['experiment', 'flask-conical', '실험'],
   ['settings', 'settings-2', '장치 설정'],
 ]
 const HEAD = {
   dashboard: ['실내 공기, 한눈에.', '지금의 공기부터 다음 환기까지, 열어조가 함께 살펴볼게요.'],
   history: ['공기의 변화를 기록해요.', '측정값과 환기 기록을 비교하며 흐름을 확인하세요.'],
-  experiment: ['조건을 바꾸고, 기록해요.', '바깥 공기 시나리오와 인원을 정하고 실험 회차를 시작·종료하세요.'],
   settings: ['우리 모형에 맞게 설정해요.', '환기 기준과 자동 환기를 실험 환경에 맞게 조정하세요.'],
 }
 const pageFromHash = () => {
@@ -54,7 +51,8 @@ export default function App() {
   const loadLatest = useCallback(async () => {
     if (document.hidden) return
     try {
-      setLatest(await getLatest())
+      const d = await getLatest()
+      setLatest(d && { ...d, telemetry: normalizeTelemetry(d.telemetry) })
       setError(null)
     } catch (e) {
       setError(`최신값을 받지 못했어요 (${e.message})`)
@@ -90,7 +88,7 @@ export default function App() {
     const to = new Date()
     const from = new Date(to.getTime() - 3600e3)
     try {
-      setSpark(await getHistory('readings', from.toISOString(), to.toISOString(), 1))
+      setSpark((await getHistory('readings', from.toISOString(), to.toISOString(), 1)).map(normalizeTelemetry))
     } catch {
       /* 무시 */
     }
@@ -259,7 +257,6 @@ export default function App() {
 
           {page === 'dashboard' && <Dashboard {...ctx} />}
           {page === 'history' && <History {...ctx} />}
-          {page === 'experiment' && <Experiment {...ctx} />}
           {page === 'settings' && <Settings {...ctx} />}
 
           <footer>
@@ -268,7 +265,7 @@ export default function App() {
               열어조 · AI 기반 실내 환기 시점 추천 시스템
             </span>
             <span>
-              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.1
+              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.7
             </span>
           </footer>
         </main>
