@@ -1,14 +1,38 @@
 // API 호출 모음. 주소는 .env 의 VITE_API_URL (깃에 올리지 않음)
+import { AUTH_ENABLED, clearSession, getAccessToken } from './auth.js'
+
 export const API_URL = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
 export const DEVICE_ID = import.meta.env.VITE_DEVICE_ID || 'vent-01'
 
+// 로그인이 풀렸을 때(401) App 에 알려 주는 함수
+let onUnauthorized = null
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn
+}
+
 async function request(method, path, body) {
   if (!API_URL) throw new Error('VITE_API_URL 이 비어 있어요 (dashboard/.env 확인)')
+  const headers = {}
+  if (body) headers['Content-Type'] = 'application/json'
+  if (AUTH_ENABLED) {
+    const token = await getAccessToken()
+    if (!token) {
+      onUnauthorized?.()
+      const e = new Error('로그인이 필요해요')
+      e.status = 401
+      throw e
+    }
+    headers.Authorization = `Bearer ${token}`
+  }
   const res = await fetch(API_URL + path, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   })
+  if (res.status === 401) {
+    clearSession()
+    onUnauthorized?.()
+  }
   let data = null
   try {
     data = await res.json()
@@ -16,7 +40,12 @@ async function request(method, path, body) {
     data = null
   }
   if (!res.ok) {
-    const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`
+    const msg =
+      res.status === 403
+        ? 'ADMIN 권한이 필요해요'
+        : res.status === 401
+          ? '로그인이 필요해요'
+          : (data && (data.message || data.error)) || `HTTP ${res.status}`
     const err = new Error(msg)
     err.status = res.status
     throw err

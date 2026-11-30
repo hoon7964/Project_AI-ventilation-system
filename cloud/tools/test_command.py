@@ -1,7 +1,8 @@
 """vent-command-api 시험 도구 (노트북에서 실행)
 
-먼저 같은 cmd 창에서 API 주소를 넣는다 (주소는 깃에 올리지 않음):
+먼저 같은 cmd 창에서 API 주소와 로그인 토큰을 넣는다 (둘 다 깃에 올리지 않음):
   set VENT_API_URL=https://xxxx.execute-api.ap-southeast-2.amazonaws.com
+  set VENT_TOKEN=...        <- py -3.12 cloud\\tools\\get_token.py 가 알려 주는 줄 (1시간 유효)
 
 사용:
   py -3.12 cloud\\tools\\test_command.py open 30          수동 환기 30초 -> 결과까지 기다림
@@ -11,6 +12,7 @@
   py -3.12 cloud\\tools\\test_command.py scenario clear
   py -3.12 cloud\\tools\\test_command.py occupancy 3        (해제: occupancy clear)
   py -3.12 cloud\\tools\\test_command.py run start 첫실험   /  run stop
+  py -3.12 cloud\\tools\\test_command.py get settings       GET 시험 (VIEW 권한도 가능)
   py -3.12 cloud\\tools\\test_command.py shadow             Shadow 현재 값 보기 (aws login 권한)
 """
 import json
@@ -33,10 +35,11 @@ def api():
 
 def call(method, path, body=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(
-        api() + path, data=data, method=method,
-        headers={"Content-Type": "application/json", "User-Agent": "vent-test/1.0"},
-    )
+    headers = {"Content-Type": "application/json", "User-Agent": "vent-test/1.0"}
+    token = os.environ.get("VENT_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(api() + path, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read() or b"null")
@@ -49,6 +52,10 @@ def show(method, path, body=None):
     status, data = call(method, path, body)
     print(f"{method} {path} {json.dumps(body, ensure_ascii=False) if body is not None else ''}")
     print(f"  -> {status} ({time.time() - t0:.2f}초) {json.dumps(data, ensure_ascii=False)}")
+    if status == 401:
+        print("  ※ 401: 로그인 토큰이 없거나 만료됐어요. get_token.py 로 다시 받아 set VENT_TOKEN=... 하세요")
+    elif status == 403:
+        print("  ※ 403: 이 계정은 ADMIN 그룹이 아니에요 (버튼·설정은 ADMIN 만)")
     return status, data
 
 
@@ -112,6 +119,9 @@ def main(argv):
         if len(rest) > 1:
             body["note"] = " ".join(rest[1:])
         show("PUT", f"/devices/{DEVICE}/run", body)
+    elif cmd == "get":
+        path = rest[0] if rest else "settings"
+        show("GET", f"/devices/{DEVICE}/{path}" if path in ("settings", "latest") else f"/{path}")
     elif cmd == "shadow":
         shadow()
     else:

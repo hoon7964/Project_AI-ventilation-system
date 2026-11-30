@@ -62,6 +62,9 @@ class Conflict(Exception):
 def handler(event, context):
     route = event.get("routeKey", "")
     params = event.get("pathParameters") or {}
+    # D. 로그인: 쓰기(POST/PUT)는 ADMIN 그룹만 (조회 GET 은 로그인만 하면 됨)
+    if not route.startswith("GET ") and not is_admin(event):
+        return resp(403, {"error": "forbidden", "message": "ADMIN 권한이 필요해요"})
     try:
         if route == "GET /commands/{cmd_id}":
             return get_command(params.get("cmd_id", ""))
@@ -91,6 +94,15 @@ def handler(event, context):
     except Exception as e:  # 예상 못 한 오류는 로그에 남기고 500
         log("error", route=route, error=repr(e))
         return resp(500, {"error": "internal_error"})
+
+
+def is_admin(event):
+    """API Gateway JWT 인증이 넘겨준 토큰 정보에서 cognito:groups 에 ADMIN 이 있는지"""
+    claims = (((event.get("requestContext") or {}).get("authorizer") or {}).get("jwt") or {}).get("claims") or {}
+    groups = claims.get("cognito:groups", "")
+    if isinstance(groups, list):
+        return "ADMIN" in groups
+    return re.search(r"\bADMIN\b", str(groups)) is not None  # HTTP API 는 "[ADMIN VIEW]" 처럼 문자열로 줌
 
 
 # ───────── 수동 명령 ─────────

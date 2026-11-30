@@ -304,6 +304,15 @@ Resources:
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
+      Auth:                            # D. 로그인 안 하면 모든 API 거부 (정훈)
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref DashboardClient
       CorsConfiguration:
         AllowOrigins: ['*']
         AllowMethods: [GET, POST, PUT, OPTIONS]
@@ -565,6 +574,78 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
 
+  # ═════════ D. 로그인 (Cognito) ─ 정훈 작성 · 대원 리뷰 ═════════
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: vent-users
+      UserPoolTier: LITE                 # 가장 기본 요금제 (기본 로그인 화면이면 충분)
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true   # 회원가입 없음, 관리자가 계정 생성
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: false
+          TemporaryPasswordValidityDays: 7
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: ADMIN
+      Description: 조회 + 버튼·설정 (대시보드 제어)
+      Precedence: 1
+      UserPoolId: !Ref UserPool
+
+  ViewGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: VIEW
+      Description: 조회만
+      Precedence: 2
+      UserPoolId: !Ref UserPool
+
+  DashboardClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: vent-dashboard
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false              # 브라우저 앱이라 비밀값 없음 (PKCE 사용)
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs:                      # 대시보드 배포 후 CloudFront 주소 추가
+        - http://localhost:5173/
+      LogoutURLs:
+        - http://localhost:5173/
+      ExplicitAuthFlows:                 # USER_PASSWORD_AUTH: 시험 도구(get_token.py)용
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  UserPoolDomain:                        # AWS 기본 로그인 화면 주소
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub vent-aiot-${AWS::AccountId}
+      UserPoolId: !Ref UserPool
+
 Outputs:
   ApiUrl:
     Description: 조회 API 주소 (대시보드에서 사용)
@@ -575,3 +656,9 @@ Outputs:
     Value: !GetAtt IotRuleRole.Arn
   AlertsTopicArn:
     Value: !Ref AlertsTopic
+  UserPoolId:
+    Value: !Ref UserPool
+  DashboardClientId:
+    Value: !Ref DashboardClient
+  CognitoDomain:
+    Value: !Sub https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
