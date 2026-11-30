@@ -622,10 +622,12 @@ Resources:
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email, profile]
       SupportedIdentityProviders: [COGNITO]
-      CallbackURLs:                      # 대시보드 배포 후 CloudFront 주소 추가
+      CallbackURLs:                      # 로그인 후 돌아올 주소 (노트북 개발용 + 배포 주소)
         - http://localhost:5173/
+        - !Sub https://${DashboardDistribution.DomainName}/
       LogoutURLs:
         - http://localhost:5173/
+        - !Sub https://${DashboardDistribution.DomainName}/
       ExplicitAuthFlows:                 # USER_PASSWORD_AUTH: 시험 도구(get_token.py)용
         - ALLOW_USER_SRP_AUTH
         - ALLOW_USER_PASSWORD_AUTH
@@ -646,6 +648,73 @@ Resources:
       Domain: !Sub vent-aiot-${AWS::AccountId}
       UserPoolId: !Ref UserPool
 
+  # ═════════ C. 대시보드 배포 (S3 + CloudFront) ─ 정훈 작성 · 대원 리뷰 ═════════
+  DashboardBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub vent-dashboard-${AWS::AccountId}
+      PublicAccessBlockConfiguration:    # 인터넷에서 직접 못 읽게 (CloudFront 로만)
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  DashboardOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub vent-dashboard-oac-${AWS::AccountId}
+        Description: CloudFront 만 vent-dashboard 버킷을 읽도록
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  DashboardDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: vent-dashboard (열어조 환기 대시보드)
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200        # 한국·아시아 포함
+        Origins:
+          - Id: dashboard-s3
+            DomainName: !GetAtt DashboardBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt DashboardOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: dashboard-s3
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS 관리형 CachingOptimized
+        CustomErrorResponses:             # 없는 주소로 들어와도 대시보드로
+          - { ErrorCode: 403, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 10 }
+          - { ErrorCode: 404, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 10 }
+
+  DashboardBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DashboardBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub ${DashboardBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${DashboardDistribution}
+
 Outputs:
   ApiUrl:
     Description: 조회 API 주소 (대시보드에서 사용)
@@ -662,3 +731,9 @@ Outputs:
     Value: !Ref DashboardClient
   CognitoDomain:
     Value: !Sub https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+  DashboardUrl:
+    Value: !Sub https://${DashboardDistribution.DomainName}/
+  DashboardBucketName:
+    Value: !Ref DashboardBucket
+  DashboardDistributionId:
+    Value: !Ref DashboardDistribution
