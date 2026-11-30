@@ -1,0 +1,123 @@
+/* 팀 UI 시안에 없는 부분만 추가 (실험 배너, 실험 화면, 열림 시간 등) */
+
+/* 창문 패널: 열림 시간 */
+.duration-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 14px; font-size: 14px; color: #5f7088; font-weight: 500; }
+.duration-field select { width: 128px; margin: 0; min-height: 40px; padding: 7px 12px; font-size: 14px; }
+.caption-alert { color: #c67469; }
+
+/* 추천 카드: 받은 시각 */
+.rec-reasons > .rec-age { margin-left: auto; }
+
+/* 설정: 파이 보고값 */
+small.reported { display: block; margin-top: 7px; font-size: 12.5px; color: #7d8ba0; font-weight: 400; }
+
+/* 이력 표의 실험 배지가 너무 길지 않게 */
+td .badge { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 620px) {
+  .duration-field select { width: 112px; }
+}
+@media (max-width: 480px) {
+  .metrics-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ───────── 가독성·디테일 다듬기 ───────── */
+:root { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
+::selection { background: #d6e4fb; color: #1f2d44; }
+:focus-visible { outline: 2px solid #4079e5; outline-offset: 2px; border-radius: 6px; }
+
+/* 사이드바: 글자가 커진 만큼 넓히고, 낮은 화면에서는 스크롤 */
+.sidebar { width: 256px; overflow-y: auto; scrollbar-width: thin; }
+.main-shell { margin-left: 256px; }
+.brand small { white-space: nowrap; font-size: 12.5px; }
+.workspace-tag > div { min-width: 0; }
+.workspace-tag small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.air-note p { font-size: 13.5px; line-height: 1.75; }
+@media (min-width: 1550px) { .sidebar { width: 272px; } .main-shell { margin-left: 272px; } }
+.workspace-tag .badge { display: none; }
+@media (max-width: 1200px) { .sidebar { width: 236px; } .main-shell { margin-left: 236px; } }
+@media (max-width: 1000px) { .sidebar { width: 214px; } .main-shell { margin-left: 214px; } }
+@media (max-width: 800px) { .sidebar { width: 268px; } .main-shell { margin-left: 0; } }
+@media (max-height: 880px) and (min-width: 801px) { .air-note { display: none; } }
+
+/* 카드: 살짝 떠오르는 느낌 */
+.metric, .panel, .recommendation { transition: box-shadow .18s ease, border-color .18s ease, transform .18s ease; }
+.metric:hover { transform: translateY(-1px); box-shadow: 0 8px 24px #2b4a7a12; }
+
+/* 숫자는 자리 맞춤 */
+.metric-value, .recommend-numbers strong, .forecast-row strong, .outdoor-weather strong, .outdoor-reading strong, td, time { font-variant-numeric: tabular-nums; }
+
+/* 불러오는 중 표시 */
+.skeleton { display: inline-block; width: 92px; height: .9em; border-radius: 8px; vertical-align: middle;
+  background: linear-gradient(90deg, #eef2f8 25%, #f6f8fc 50%, #eef2f8 75%); background-size: 200% 100%; animation: shimmer 1.3s ease-in-out infinite; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+/* 알림 토스트 */
+.toast { font-size: 14px; }
+
+/* 버튼 누름 느낌 */
+.button:not(:disabled):active, .nav-item:active { transform: translateY(1px); }
+
+/* 차트 영역 */
+.chart-wrap { position: relative; margin-top: 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+  .metric:hover { transform: none; }
+}
+.metric-value > .skeleton { width: 104px; height: 34px; margin: 8px 0 2px; border-radius: 10px; }
+
+/* 토스트: 넓어진 사이드바 기준으로 가운데 */
+.toast { left: calc(50% + 128px); font-size: 14.5px; animation: toast-in .22s ease-out; }
+.toast.error { border-color: #f0d2cc; color: #b0584c; }
+.toast.error button { color: #c0786d; }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+@media (min-width: 1550px) { .toast { left: calc(50% + 136px); } }
+@media (max-width: 1200px) { .toast { left: calc(50% + 118px); } }
+@media (max-width: 1000px) { .toast { left: calc(50% + 107px); } }
+@media (max-width: 800px) { .toast { left: 50%; } }
+
+/* 창문 패널: 바깥 공기 경고 */
+.caption-warn { color: #b9853a; }
+
+/* ───────── AI 예측 패널 ───────── */
+.pred-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: -4px 0 16px; }
+.pred-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: #6c7d96; background: #f5f7fb; border: 1px solid #edf1f7; border-radius: 6px; padding: 3px 8px; }
+.pred-chip.ok { color: #3f826d; background: #eef8f4; border-color: #d9eee5; }
+.pred-chip.mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; letter-spacing: -.2px; }
+.pred-age { font-size: 12.5px; color: #7d8ba0; }
+.pred-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: #5d6f8a; background: #fff; border: 1px solid #e2e9f2; border-radius: 7px; padding: 5px 10px; min-height: 32px; }
+.pred-toggle.on { color: #2f7e65; background: #eef8f4; border-color: #cfe8dd; }
+.chart-legend .line.open { border-top: 2px dotted #3f9a7d; }
+.chart-legend .line.target { border-top: 1px dotted #8fc3ad; }
+.chart-legend .swatch { display: inline-block; width: 16px; height: 9px; border-radius: 3px; }
+.chart-legend .swatch.band { background: rgba(127, 159, 230, .22); }
+
+.ai-insights { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.ai-insight { display: flex; gap: 12px; align-items: flex-start; border: 1px solid #edf1f7; border-radius: 10px; padding: 13px 14px; background: #fafbfe; }
+.ai-insight-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; flex-shrink: 0; background: #e8effc; color: #5f87d6; }
+.ai-insight.open .ai-insight-icon { background: #e4f4ed; color: #3f9a7d; }
+.ai-insight small { display: block; font-size: 12.5px; color: #7586a0; }
+.ai-insight strong { display: block; font-size: 16px; font-weight: 600; letter-spacing: -.3px; color: #2a3a55; margin: 2px 0 3px; }
+.ai-insight p { font-size: 13px; color: #6b7c95; line-height: 1.55; }
+
+.forecast-row > div { flex-wrap: wrap; row-gap: 2px; }
+.forecast-row em.range { flex-basis: 100%; font-style: normal; font-size: 12px; color: #8a98ad; font-variant-numeric: tabular-nums; }
+.pred-note { margin-top: 12px; font-size: 12.5px; color: #8190a6; line-height: 1.6; }
+
+.pred-empty { display: flex; gap: 12px; align-items: flex-start; margin-top: 14px; padding: 14px 16px; border-radius: 10px; background: #f7f9fd; border: 1px dashed #dfe7f3; color: #6f87b1; }
+.pred-empty strong { display: block; font-size: 14.5px; color: #4d6488; }
+.pred-empty p { font-size: 13px; color: #6f809a; margin-top: 3px; line-height: 1.6; }
+
+/* 추천 카드: 시간 계산 방식 */
+.rec-method { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.rec-method span { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: #4f78c4; background: #ffffffb3; border: 1px solid #d9e5f8; border-radius: 6px; padding: 3px 8px; }
+.rec-method span.warn { color: #b4823b; border-color: #f1dfc1; }
+
+@media (max-width: 620px) {
+  .ai-insights { grid-template-columns: minmax(0, 1fr); }
+  .pred-toggle { margin-left: 0; }
+}
+.ai-insights.single { grid-template-columns: minmax(0, 1fr); }
+.rec-method span.note { color: #5f7088; border-color: #e3e9f2; }
+.recommend-numbers small .ref-tag { font-style: normal; margin-left: 6px; font-size: 11px; font-weight: 600; color: #b4823b; background: #fdf3e3; border-radius: 4px; padding: 1px 5px; vertical-align: 1px; }
