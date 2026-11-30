@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API_URL, DEVICE_ID, getHistory, getLatest, getSettings } from './api.js'
+import { API_URL, DEVICE_ID, getHistory, getLatest, getSettings, setUnauthorizedHandler } from './api.js'
+import { AUTH_ENABLED, currentUser, getAccessToken, handleRedirect, logout } from './auth.js'
 import { buildEvents, fmtDateLong, fmtAgo, normalizeTelemetry } from './format.js'
 import Icon from './Icon.jsx'
 import { Toast } from './ui.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import History from './pages/History.jsx'
 import Settings from './pages/Settings.jsx'
+import LoginScreen from './components/Login.jsx'
 
 const LATEST_EVERY_MS = 5000 // SAD: 화면 15초 이내
 const SETTINGS_EVERY_MS = 30000
 const EVENTS_EVERY_MS = 30000
 const SPARK_EVERY_MS = 15000
 
-// TODO(D. Cognito): ADMIN 그룹일 때만 true. 지금은 로그인이 없어 모두 제어 가능.
-const ROLE = 'ADMIN'
+const ROLE_LABEL = { ADMIN: '관리자', VIEW: '조회 전용', NONE: '권한 없음' }
 
 const NAV = [
   ['dashboard', 'layout-dashboard', '대시보드'],
@@ -41,6 +42,26 @@ export default function App() {
   const [now, setNow] = useState(Date.now())
   const [toast, setToast] = useState(null)
   const toastTimer = useRef(null)
+  // D. 로그인 상태: checking → signed-in / signed-out. .env 에 Cognito 설정이 없으면 disabled (로그인 없이)
+  const [auth, setAuth] = useState(() => ({ status: AUTH_ENABLED ? 'checking' : 'disabled', user: null, error: null }))
+  const ready = auth.status === 'signed-in' || auth.status === 'disabled'
+
+  useEffect(() => {
+    if (!AUTH_ENABLED) return
+    setUnauthorizedHandler(() =>
+      setAuth((a) => (a.status === 'signed-in' ? { status: 'signed-out', user: null, error: '로그인이 만료됐어요. 다시 로그인해 주세요.' } : a)),
+    )
+    ;(async () => {
+      try {
+        await handleRedirect()
+      } catch (e) {
+        setAuth({ status: 'signed-out', user: null, error: `로그인하지 못했어요: ${e.message}` })
+        return
+      }
+      const token = await getAccessToken()
+      setAuth(token ? { status: 'signed-in', user: currentUser(), error: null } : { status: 'signed-out', user: null, error: null })
+    })()
+  }, [])
 
   const notify = useCallback((text, tone = 'ok') => {
     clearTimeout(toastTimer.current)
@@ -95,6 +116,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!ready) return
     loadLatest()
     loadSettings()
     loadEvents()
@@ -112,7 +134,7 @@ export default function App() {
       timers.forEach(clearInterval)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [loadLatest, loadSettings, loadEvents, loadSpark])
+  }, [ready, loadLatest, loadSettings, loadEvents, loadSpark])
 
   useEffect(() => {
     const onHash = () => setPage(pageFromHash())
@@ -136,7 +158,10 @@ export default function App() {
   const status = latest?.status
   const online = Boolean(status?.online)
   const lastSeen = status?.last_seen_ts ?? latest?.last_seen_ts ?? status?.last_heartbeat_ts
-  const canControl = ROLE === 'ADMIN'
+  const role = auth.status === 'disabled' ? 'ADMIN' : auth.user?.role || 'NONE'
+  const canControl = role === 'ADMIN'
+  const userName = auth.user?.email || '열어조 팀'
+  const initial = (auth.user?.email || '열').slice(0, 1).toUpperCase()
   const ctx = { latest, settings, events, spark, now, online, lastSeen, canControl, notify, refreshAll, go, loadSettings, loadLatest }
 
   const [title, sub] = HEAD[page]
@@ -146,6 +171,8 @@ export default function App() {
   useEffect(() => {
     document.title = `${latest && !online ? '● 오프라인 · ' : ''}${navLabel} · 열어조 환기 대시보드`
   }, [navLabel, latest, online])
+
+  if (!ready) return <LoginScreen status={auth.status} error={auth.error} />
 
   return (
     <div className="app-shell">
@@ -199,12 +226,18 @@ export default function App() {
             <span>AI 기반 환기 시점 추천</span>
           </div>
           <div className="profile">
-            <span className="avatar">열</span>
+            <span className="avatar">{initial}</span>
             <div>
-              <strong>열어조 팀</strong>
-              <small>{ROLE === 'ADMIN' ? '관리자' : '조회 전용'} · 로그인 연결 전</small>
+              <strong title={userName}>{userName}</strong>
+              <small>{auth.status === 'disabled' ? '로그인 설정 전' : ROLE_LABEL[role]}</small>
             </div>
-            <Icon name="shield-check" size={17} />
+            {auth.status === 'signed-in' ? (
+              <button className="icon-button logout-button" onClick={logout} aria-label="로그아웃" title="로그아웃">
+                <Icon name="arrow-up-right" size={17} />
+              </button>
+            ) : (
+              <Icon name="shield-check" size={17} />
+            )}
           </div>
         </div>
       </aside>
@@ -221,7 +254,9 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             <span className="topbar-date">{fmtDateLong(now)}</span>
-            <span className="top-avatar">열</span>
+            <span className="top-avatar" title={`${userName} · ${ROLE_LABEL[role]}`}>
+              {initial}
+            </span>
           </div>
         </header>
 
@@ -248,6 +283,18 @@ export default function App() {
               dashboard/.env 에 VITE_API_URL 을 넣고 npm run dev 를 다시 실행해 주세요.
             </div>
           )}
+          {!AUTH_ENABLED && (
+            <div className="state-warning">
+              <Icon name="triangle-alert" />
+              로그인 설정이 없어요. dashboard/.env 에 VITE_COGNITO_DOMAIN, VITE_COGNITO_CLIENT_ID 를 넣어 주세요.
+            </div>
+          )}
+          {auth.status === 'signed-in' && role === 'NONE' && (
+            <div className="state-warning">
+              <Icon name="triangle-alert" />
+              이 계정은 아직 그룹(ADMIN/VIEW)이 없어요. 관리자에게 그룹 추가를 요청해 주세요.
+            </div>
+          )}
           {error && (
             <div className="state-warning">
               <Icon name="triangle-alert" />
@@ -265,7 +312,7 @@ export default function App() {
               열어조 · AI 기반 실내 환기 시점 추천 시스템
             </span>
             <span>
-              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.7
+              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.8
             </span>
           </footer>
         </main>

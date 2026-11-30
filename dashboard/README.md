@@ -35,3 +35,9 @@ npm run dev                 -> http://localhost:5173
 - 닫아 두면(1~15분)·지금 열면(10초~10분) 예측선, 검증 오차 90% 범위, 기준 도달 시각, 목표 도달 시간, 모델 버전·학습 데이터 출처
 - 추천: SAD 형식(need_vent, start_ts, reason_code)과 모델 형식(action, start_at, reason_codes, duration_method) 모두 표시
 - 측정값 이름: pm25_ugm3/occupancy 와 indoor_pm25_ugm3/occupancy_count 모두 표시
+
+## D. 로그인 (v1.8~)
+- .env 에 VITE_COGNITO_DOMAIN, VITE_COGNITO_CLIENT_ID (sam deploy Outputs 의 CognitoDomain, DashboardClientId)
+- 로그인: Cognito 기본 로그인 화면 (Authorization Code + PKCE). 토큰은 탭별 sessionStorage.
+- ADMIN: 버튼·설정 가능 / VIEW: 조회만 (버튼 비활성) / 그룹 없음: 안내 표시
+- dev 서버는 반드시 http://localhost:5173 (Cognito 콜백 주소와 같아야 함)
