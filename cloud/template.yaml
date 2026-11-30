@@ -440,6 +440,32 @@ Resources:
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !GetAtt AlertRule.Arn
 
+  ActuatorEndRule:                     # 자동·안전으로 닫힐 때 <환기 종료> 알림 (수동 닫기는 Lambda 가 무시)
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: vent_actuator_end_to_notify
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        RuleDisabled: false
+        Sql: "SELECT *, topic(2) AS device_id, 'END' AS kind FROM 'vent/+/actuator' WHERE state = 'CLOSED'"
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt NotifyFunction.Arn
+        ErrorAction:
+          S3:
+            BucketName: !Ref DataBucket
+            Key: 'errors/${topic()}/${timestamp()}-${newuuid()}.json'
+            RoleArn: !GetAtt IotRuleRole.Arn
+
+  ActuatorEndRuleInvokePermission:     # 위 규칙이 vent-notify 를 부를 수 있게
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt NotifyFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt ActuatorEndRule.Arn
+
   # ═════════ C2 (정훈) ─ B. 원격 명령·설정 ═════════
   CommandApiLogGroup:
     Type: AWS::Logs::LogGroup

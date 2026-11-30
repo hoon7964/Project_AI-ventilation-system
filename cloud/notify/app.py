@@ -1,13 +1,16 @@
 """vent-notify (C2 정훈)
 
 1) IoT Rule vent_alert_to_notify (vent/+/alert)
-   -> rec_id-index 로 추천 내용 찾기 -> SNS 이메일 + 디스코드
+   -> rec_id-index 로 추천 내용 찾기 -> SNS 이메일 + 디스코드  <환기 시작> / <환기 보류>
    - 5분 넘게 늦은 alert 는 버린다 (SAD 4.2)
-2) EventBridge 5분 스케줄 (vent-offline-check)
-   -> vent-device-status 에서 heartbeat 가 15분 넘게 없으면 오프라인 알림
+2) IoT Rule vent_actuator_end_to_notify (vent/+/actuator, state=CLOSED)   ← 추가
+   -> 자동(AUTO)·안전(SAFETY)으로 닫힐 때 <환기 종료> 알림. 수동(MANUAL) 닫기는 알림 안 함
+3) EventBridge 5분 스케줄 (vent-offline-check)
+   -> vent-device-status 에서 heartbeat 가 15분 넘게 없으면 <기기 오프라인> 알림
 
 같은 알림은 vent-notify-log 테이블에 먼저 기록(조건부 저장)해서 한 번만 보낸다.
   추천 알림:   rec#{rec_id}
+  종료 알림:   end#{device_id}#{ts}
   오프라인:    offline#{device_id}#{마지막 heartbeat 수신 시각}
 """
 import json
@@ -43,6 +46,19 @@ REASON_TEXT = {
     "CO2_OVERRIDE": "CO2가 매우 높아서 미세먼지와 상관없이 환기해요",
     "UNREACHABLE": "목표 농도까지 낮추기 어려워요",
     "PROTECT_OPEN": "보호 동작으로 열어요",
+    "PM_INDOOR_HIGH": "실내 미세먼지가 높아요",
+    "HUMIDITY_HIGH": "실내 습도가 높아요",
+    "TEMP_STOP": "실내 온도가 범위를 벗어났어요",
+    "NO_OCCUPANTS": "사람이 없어서 예측 환기를 취소했어요",
+    "PRE_VENTILATION_BEFORE_PRECIPITATION": "곧 비·눈 예보가 있어 미리 짧게 환기해요",
+}
+
+# 알림 종류별 제목·색(디스코드 왼쪽 띠 색)
+KIND_STYLE = {
+    "START": ("<환기 시작>", 0x2ECC71),    # 초록
+    "HOLD": ("<환기 보류>", 0xF39C12),     # 주황
+    "END": ("<환기 종료>", 0x3498DB),      # 파랑
+    "OFFLINE": ("<기기 오프라인>", 0xE74C3C),  # 빨강
 }
 
 _discord_url = None  # SSM 값을 Lambda 가 살아 있는 동안 재사용
@@ -52,7 +68,9 @@ _discord_url = None  # SSM 값을 Lambda 가 살아 있는 동안 재사용
 def handler(event, context):
     if event.get("source") == "aws.events":  # EventBridge 스케줄
         return check_offline()
-    return handle_alert(event)  # IoT Rule
+    if event.get("kind") == "END":  # IoT Rule vent_actuator_end_to_notify
+        return handle_end(event)
+    return handle_alert(event)  # IoT Rule vent_alert_to_notify
 
 
 # ───────── 1) 추천 알림 ─────────
@@ -79,8 +97,8 @@ def handle_alert(event):
         return {"status": "skipped", "rec_id": rec_id}
 
     rec = find_recommendation(rec_id)
-    subject, body = build_rec_message(device_id, rec_id, rec)
-    sent = send_all(subject, body)
+    kind, subject, body = build_rec_message(device_id, rec_id, rec)
+    sent = send_all(kind, subject, body)
     if not any(sent.values()):
         release(key)  # 둘 다 실패 -> 기록을 지우고 오류를 내서 Lambda 가 다시 시도하게
         raise RuntimeError(f"SNS와 디스코드 모두 실패: rec_id={rec_id}")
@@ -105,24 +123,83 @@ def find_recommendation(rec_id):
 
 
 def build_rec_message(device_id, rec_id, rec):
-    subject = f"[vent] {device_id} ventilation alert"  # SNS 제목은 영어(ASCII)
     if rec is None:
-        body = (
-            "환기 알림이 왔지만 추천 내용을 찾지 못했어요.\n"
-            f"기기: {device_id}\n"
-            f"rec_id: {rec_id}"
-        )
-        return subject, body
+        body = "\n".join([
+            "환기 알림이 왔지만 추천 내용을 찾지 못했어요.",
+            f"기기: {device_id}",
+            f"rec_id: {rec_id}",
+        ])
+        return "START", f"[vent] {device_id} ventilation START", body
 
     code = rec.get("reason_code", "")
-    body = "\n".join([
-        f"기기: {device_id}",
-        f"환기 시작: {to_kst(rec.get('start_ts'))}",
-        f"권장 시간: {fmt_duration(rec.get('duration_sec'))}",
-        f"사유: {REASON_TEXT.get(code, code)} ({code})",
-        f"rec_id: {rec_id}",
-    ])
-    return subject, body
+    reason = f"{REASON_TEXT.get(code, code)} ({code})"
+    co2 = rec.get("co2_ppm")
+    if rec.get("need_vent") is False:  # 미세먼지 등으로 보류
+        kind = "HOLD"
+        lines = [
+            f"사유: {reason}",
+            f"현재 CO2: {fmt_ppm(co2)}",
+            f"시각: {to_kst(rec.get('ts'))}",
+        ]
+    else:
+        kind = "START"
+        lines = [
+            f"사유: {reason}",
+            f"시작: {to_kst(rec.get('start_ts'))}",
+            f"권장 시간: {fmt_duration(rec.get('duration_sec'))}",
+            f"현재 CO2: {fmt_ppm(co2)}",
+        ]
+    lines += [f"기기: {device_id}", f"rec_id: {rec_id}"]
+    subject = f"[vent] {device_id} ventilation {kind}"  # SNS 제목은 영어(ASCII)
+    return kind, subject, "\n".join(lines)
+
+
+# ───────── 1-2) 환기 종료 알림 (추가) ─────────
+def handle_end(event):
+    device_id = event.get("device_id", "unknown")
+    ts = event.get("ts")
+    trigger = event.get("trigger")
+    if event.get("state") != "CLOSED" or trigger == "MANUAL":
+        return {"status": "ignored", "trigger": trigger}  # 수동 닫기는 알림 안 함
+    try:
+        age = (now_utc() - parse_ts(ts)).total_seconds()
+    except (TypeError, ValueError):
+        log("bad_ts", ts=ts)
+        return {"status": "bad_ts"}
+    if age > LATE_ALERT_SEC:
+        log("late_end_dropped", ts=ts, age_sec=int(age))
+        return {"status": "late", "age_sec": int(age)}
+
+    key = f"end#{device_id}#{ts}"
+    if not claim(key, device_id=device_id, end_ts=ts):
+        return {"status": "skipped"}
+
+    rec_id = event.get("rec_id")
+    rec = find_recommendation(rec_id) if rec_id else None
+    lines = [f"종료: {to_kst(ts)}"]
+    if event.get("opened_sec") is not None:
+        lines.append(f"열려 있던 시간: {fmt_duration(event.get('opened_sec'))}")
+    if rec is not None:
+        code = rec.get("reason_code", "")
+        lines.append(f"환기 사유: {REASON_TEXT.get(code, code)} ({code})")
+        if rec.get("co2_ppm") is not None:
+            lines.append(f"CO2: {fmt_ppm(rec.get('co2_ppm'))} → {fmt_ppm(event.get('co2_ppm_at'))}")
+    elif event.get("co2_ppm_at") is not None:
+        lines.append(f"닫을 때 CO2: {fmt_ppm(event.get('co2_ppm_at'))}")
+    if event.get("est_ach") is not None:
+        lines.append(f"추정 환기량: 시간당 {event.get('est_ach')}회")
+    if trigger == "SAFETY":
+        lines.append("안전 규칙으로 닫혔어요 (최대 열림 시간 등)")
+    lines.append(f"기기: {device_id}")
+    if rec_id:
+        lines.append(f"rec_id: {rec_id}")
+
+    sent = send_all("END", f"[vent] {device_id} ventilation END", "\n".join(lines))
+    if not any(sent.values()):
+        release(key)
+        raise RuntimeError(f"SNS와 디스코드 모두 실패: end {device_id} {ts}")
+    log("end_sent", device_id=device_id, ts=ts, **sent)
+    return {"status": "sent", **sent}
 
 
 # ───────── 2) 오프라인 알림 ─────────
@@ -158,7 +235,7 @@ def check_offline():
             f"마지막 heartbeat: {to_kst(last_dt.isoformat())}",
             "전원, 와이파이, 파이 프로그램을 확인해 주세요.",
         ])
-        sent = send_all(subject, body)
+        sent = send_all("OFFLINE", subject, body)
         if not any(sent.values()):
             release(key)  # 다음 5분 스케줄에서 다시 시도
         alerted.append({"device_id": device_id, **sent})
@@ -188,15 +265,18 @@ def release(key):
 
 
 # ───────── 보내기 ─────────
-def send_all(subject, body):
+def send_all(kind, subject, body):
+    """이메일: 본문 첫 줄에 <환기 시작> 같은 제목 + 구분선. 디스코드: 색 띠가 있는 카드(embed)."""
+    title, color = KIND_STYLE.get(kind, (subject, 0x95A5A6))
     result = {"sns": False, "discord": False}
     try:
-        sns.publish(TopicArn=TOPIC_ARN, Subject=subject, Message=body)
+        sns.publish(TopicArn=TOPIC_ARN, Subject=subject,
+                    Message=f"{title}\n━━━━━━━━━━━━━━━━\n{body}")
         result["sns"] = True
     except Exception as e:
         log("sns_failed", error=str(e))
     try:
-        send_discord(f"**{subject}**\n{body}")
+        send_discord(title, body, color)
         result["discord"] = True
     except Exception as e:
         log("discord_failed", error=str(e))
@@ -211,8 +291,8 @@ def get_discord_url():
     return _discord_url
 
 
-def send_discord(text):
-    data = json.dumps({"content": text}).encode("utf-8")
+def send_discord(title, body, color):
+    data = json.dumps({"embeds": [{"title": title, "description": body, "color": color}]}).encode("utf-8")
     req = urllib.request.Request(
         get_discord_url(),
         data=data,
@@ -238,6 +318,13 @@ def to_kst(s):
         return parse_ts(s).astimezone(KST).strftime("%Y-%m-%d %H:%M:%S (KST)")
     except (TypeError, ValueError):
         return str(s)
+
+
+def fmt_ppm(v):
+    try:
+        return f"{float(v):.0f}ppm"
+    except (TypeError, ValueError):
+        return "-"
 
 
 def fmt_duration(sec):

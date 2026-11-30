@@ -61,6 +61,12 @@ export const REASON_TEXT = {
   CO2_OVERRIDE: 'CO2가 매우 높아서 미세먼지와 상관없이 환기해요',
   UNREACHABLE: '목표 농도까지 낮추기 어려워요',
   PROTECT_OPEN: '보호 동작으로 열어요',
+  // 팀원이 vent-notify(app.py)에 추가한 사유 — 알림 문구와 똑같이 맞춤
+  PM_INDOOR_HIGH: '실내 미세먼지가 높아요',
+  HUMIDITY_HIGH: '실내 습도가 높아요',
+  TEMP_STOP: '실내 온도가 범위를 벗어났어요',
+  NO_OCCUPANTS: '사람이 없어서 예측 환기를 취소했어요',
+  PRE_VENTILATION_BEFORE_PRECIPITATION: '곧 비·눈 예보가 있어 미리 짧게 환기해요',
 }
 
 export const RESULT_TEXT = {

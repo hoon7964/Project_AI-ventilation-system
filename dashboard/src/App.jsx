@@ -312,7 +312,7 @@ export default function App() {
               열어조 · AI 기반 실내 환기 시점 추천 시스템
             </span>
             <span>
-              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.8
+              마지막 연결 {lastSeen ? fmtAgo(lastSeen, now) : '-'} <i /> 시간은 모두 KST <i /> UI v1.9
             </span>
           </footer>
         </main>
