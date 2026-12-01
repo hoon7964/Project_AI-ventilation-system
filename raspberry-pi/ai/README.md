@@ -1,6 +1,6 @@
 # 열어조 환기 AI — 외부 API + 추가 규칙 + SAD 메시지 패키지
 
-기존 `ventilation_model.py`(예측·판단 규칙)는 **한 글자도 바꾸지 않고** 그대로 두고, 새로 만든 것은 전부 `vent_ai.py` 한 파일에 넣었습니다. 붙인 것은 세 가지입니다.
+기존 `ventilation_model.py`(예측·판단 규칙)는 그대로 두고, 새로 만든 것은 전부 `vent_ai.py` 한 파일에 넣었습니다. (2026-11-30: 판단 설정 3개만 `ventilation_model.py`에 추가, 기본값은 원래 동작 — 맨 아래 수정 기록) 붙인 것은 세 가지입니다.
 
 1. **외부 API 수집**: 에어코리아(실외 PM2.5)와 기상청(기온·습도·강수·강수예보)을 받아 모델 입력에 넣습니다.
 2. **추가 규칙**: 기존 모델에 없던 실내 PM, 습도, 실내 온도, 인원 규칙입니다(하드규칙 v3).
@@ -8,7 +8,7 @@
 
 ```text
 ai/
-├─ ventilation_model.py   기존 모델 (팀원 파일 원본 그대로, 수정 없음)
+├─ ventilation_model.py   기존 모델 (2026-11-30 판단 설정 3개 추가, 기본값은 원래 동작. 원본은 ventilation_model.orig.py)
 ├─ model.npz              가중치 (지금은 합성 데이터로 학습한 시험용)
 ├─ vent_ai.py             ★새로 추가한 것 전부: 외부 API + 추가 규칙 + SAD 메시지 + 파이 실행 + 학습 CSV + 시험
 ├─ .env                   API 키 (에어코리아·기상청 같은 키) ─ 깃에 올리지 말 것(저장소가 public)
@@ -20,7 +20,7 @@ ai/
 
 ```bash
 pip install -r requirements.txt        # numpy, paho-mqtt
-python vent_ai.py selftest             # 네트워크 없이 전체 시험 → "전부 통과: 40개"
+python vent_ai.py selftest             # 네트워크 없이 전체 시험 → "전부 통과: 58개"
 python vent_ai.py outdoor              # .env 키로 실제 에어코리아·기상청 호출 결과 확인
 python vent_ai.py demo                 # 가짜 외부 API로 20분 시뮬레이션, 나가는 MQTT 메시지 출력
 python vent_ai.py run --dry-run        # 파이 실행 흐름(MQTT 없이 콘솔 출력)
@@ -99,7 +99,7 @@ python vent_ai.py run                  # 파이 실제 실행(인증서 ~/airtim
 | 토픽 | 언제 | SAD 필드 | 추가 필드(서버는 `SELECT *`라 그대로 저장) |
 |---|---|---|---|
 | telemetry | 10초 | co2_ppm, pm25_ugm3, temp_c, humidity_pct, occupancy, outdoor_pm25_ugm3, outdoor_temp_c, outdoor_source(API/SCENARIO), quality | window_open, window_changed_at, outdoor_observed_at, outdoor_humidity_pct, outdoor_precip_type, outdoor_co2_ppm, outdoor_station (**실제 데이터 학습에 필요**) |
-| prediction | 1분 + 인원 변화 즉시 | horizons [5,10,15분], model_version | threshold_eta_sec, training_source, curve_status |
+| prediction | 1분 + 인원 변화 즉시 (예측 준비 전에도) | horizons [5,10,15분], model_version | `ai.update()`의 prediction 전체: status, reason_codes, base_ts, curves(closed·open, lower/upper), observed_co2_ppm, threshold_eta_sec, target_eta_sec, inference_ms 등 |
 | recommendation | 판단이 바뀔 때 | rec_id(UUID), need_vent, start_ts, duration_sec(10~600), reason_code | action, reason_codes(원래 사유), warnings, co2_ppm, model_version |
 | alert | 지금 열 때 / CO2가 높은데 PM 때문에 못 열 때 | rec_id (**항상 같은 rec_id의 recommendation 바로 뒤**) | — |
 | actuator | 모터 동작 후 | state, trigger(AUTO/MANUAL/SAFETY), rec_id 또는 cmd_id, result | 닫힐 때 co2_ppm_at, est_ach |
@@ -183,3 +183,37 @@ python ventilation_model.py train --csv real.csv --model model.npz --report repo
 - 실외 CO2는 420ppm 상수입니다.
 - 실제 API 호출은 만든 환경(클라우드)에서 공공데이터포털 접속이 막혀 실행하지 못했습니다. 응답 해석은 실제 응답 형식(동작구 통신장애 `-`, `24:00` 포함)으로 시험했고, 같은 키·주소는 브라우저에서 정상 응답을 확인했습니다. 노트북이나 파이에서 `python vent_ai.py outdoor`로 한 번 확인해 주세요.
 - 모터(LED) 자체의 600초 제한과 종료 시 닫기는 AI가 죽어도 동작하도록 파이 쪽에도 따로 두세요(기존 모델 설명과 같음).
+
+## 10. 수정 기록
+
+### 2026-11-25 윤호 (라즈베리파이 연결하며 발견)
+
+`ventilation_model.py`와 판단 규칙·숫자는 그대로이고, `vent_ai.py`만 고쳤습니다. 원본은 `vent_ai.orig.py`로 남겨 두었습니다.
+
+| 곳 | 문제 | 수정 |
+|---|---|---|
+| `VentAgent._window_at` | 두 측정 사이(10초 안)에 창문이 열렸다 닫히면(대시보드 열기 → 바로 닫기, 열린 직후 재시작 등) 상태는 직전 기록과 같은데 바뀐 시각만 달라져서 모델이 `window_changed_at changed without a state change`로 거부. 직전 기록이 그대로 남아 **그 뒤 모든 입력이 거부되고 AI가 멈춤** | 상태가 직전 기록과 같으면 바뀐 시각도 직전 기록 값으로 맞춤 (10초 미만 깜빡임은 무시) |
+| `VentAgent.set_policy` (추가) | 실행 중 기준값을 바꾸는 함수가 없어서 대시보드 설정(Shadow의 기준·목표·예외 CO2)을 적용할 수 없음 | `Policy`를 받아 예측·기본 판단·추가 규칙에 한 번에 적용. 값이 맞지 않으면 `Policy`를 만들 때 `ValueError` |
+| `VentAgent.step` | 시나리오 모드의 실외 관측 시각이 `now`라서 telemetry `ts`(10초 칸 시작)보다 늦음 → `export` 때 `outdoor_observed_at is in the future`로 그 행이 빠짐 | 관측 시각을 10초 칸 시작 이하로 맞춤 |
+| `VentAgent.set_prediction_only` (추가) | 창문을 여는 판단을 AI 예측으로만 하고 싶음 (팀 결정) | 켜면 기존 모델의 예측 규칙(15분 뒤 예측 ≥ 기준, 2분 연속)과 4500ppm 보호로만 엶. 지금 측정값 ≥ 기준, 실내 PM·습도 추가 규칙, 비 예보 전 미리 열기는 `HOLD`(`PREDICTION_NOT_CONFIRMED`/`PREDICTION_UNAVAILABLE`). 닫기·안전 규칙은 그대로. `VentAgent(prediction_only=True)`로도 켬 |
+| `MessageBuilder.prediction` | 예측 요약(horizons)만 보내고, 준비 전에는 아예 안 보냄 | 팀 요청으로 `ai.update()`의 prediction 전체를 싣고 horizons도 유지. 준비 전에도 `status`와 함께 1분마다 보냄. numpy 숫자·NaN은 JSON에 맞게 변환(`_jsonable`) |
+
+- `AGENT_API_VERSION` 추가 (2: 처음 세 가지, 3: prediction 전체 전송, 4: 예측 전용 열기). `raspberry-pi/ai_link.py`가 시작할 때 4 이상인지 확인합니다.
+- `selftest` 7·8절에 위 수정 시험 12개를 추가했습니다(원본 40개 + 12개). 원래 코드로 같은 시험을 돌리면 첫 번째 시험에서 AI가 계속 `INVALID_SENSOR_INPUT`을 냅니다.
+- 파이 실행은 `vent_ai.py run` 대신 `raspberry-pi/collector.py` + `ai_link.py`가 합니다(인터넷이 끊겨도 메시지 보관·재전송, 10초 칸 맞춤, 대시보드 설정 받기).
+
+### 2026-11-30 윤호 (팀 결정: 예측 판단 시간 줄이기 + 측정 절대 기준)
+
+상자 실험에서 15분 뒤·2분 연속은 너무 늦고, 입김으로 CO2가 갑자기 오르면 예측이 따라가지 못해서(학습 범위 밖) 바꿨습니다.
+
+| 곳 | 수정 |
+|---|---|
+| `ventilation_model.Policy` | 설정 3개 추가: `decision_horizon_sec`(예측 판단 지점, 기본 900), `confirm_sec`(확인 시간, 기본 0 = 원래 분 단위 2번), `measured_open_ppm`(측정값으로 여는 기준, 기본 0 = threshold_ppm). **기본값이면 원래와 똑같이 동작** |
+| `ventilation_model.Controller._decide` | 위 설정을 사용. `confirm_sec`가 있으면 10초마다 확인해 그 시간 동안 끊김 없이 이어져야 확인, 측정 기준은 `measured_open_ppm` |
+| `vent_ai.VentAgent.set_prediction_only` | 켜면 위 설정을 300초 / 60초 / 2000ppm으로 (`PREDICTION_ONLY_DEFAULTS`). 대시보드에서 기준을 바꿔도 유지 |
+| `vent_ai` 대기 사유 | 예측이 학습 범위 밖이면 `PREDICTION_OUT_OF_RANGE`로 구분 |
+
+- 원본은 `ventilation_model.orig.py`로 남겨 두었습니다. `selftest`의 파일 확인도 수정본 기준으로 바꿨습니다(전부 통과: 58개).
+- 시험 결과: 1분에 48ppm씩 천천히 오르면 예약 시점만 달라지고 실제로 여는 시점(기준 넘기 1분 전)은 같았습니다.
+  1분에 약 100ppm씩 오르면 확인이 5번까지 쌓인 뒤 학습 범위를 벗어나 예측으로는 못 열고, 측정 2000 기준으로 열렸습니다.
+

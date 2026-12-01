@@ -17,6 +17,20 @@ ventilation_model.py 는 원본 그대로 두고 import 만 한다. 필요한 �
     out["messages"] → MQTT 발행, out["command"] → 모터/LED, 동작 후 agent.on_actuator(...) 발행
 
 구성(아래 순서): 1 외부 API / 2 추가 규칙 / 3 SAD 메시지 / 4 VentAgent / 5 학습 CSV / 6 파이 실행 / 7 시험 / 8 명령줄
+
+수정 기록
+  2026-11-25 윤호 (파이 연결하며 발견, 판단 규칙·숫자는 그대로)
+    - VentAgent._window_at: 10초 안에 창문이 열렸다 닫히면 이후 입력이 계속 거부되어 AI가 멈추던 문제
+    - VentAgent.set_policy 추가: 실행 중 기준값 변경(대시보드 Shadow 설정)
+    - VentAgent.step: 시나리오 모드 telemetry 의 outdoor_observed_at 이 ts 보다 늦던 문제
+    - selftest 에 위 3가지 시험 추가
+    - prediction 메시지: 요약(horizons)만 보내던 것을 ai.update() 의 prediction 전체 + horizons 로 (팀 요청),
+      예측 준비 전(status != READY)에도 1분마다 보냄
+    - 예측 전용 열기(prediction_only): 여는 판단을 AI 예측으로만 (측정값 기준 열기 끔, 닫기·안전 규칙은 그대로)
+  2026-11-30 윤호
+    - 예측 전용: 5분 뒤 예측(decision_horizon_sec=300), 1분 연속 확인(confirm_sec=60), 측정 CO2 2000 이상이면 바로
+      (measured_open_ppm=2000). 이를 위해 ventilation_model.Policy 에 이 3개 설정을 추가(기본값은 원래 동작)
+    - 학습 범위 밖 예측이면 이유를 PREDICTION_OUT_OF_RANGE 로 구분
 """
 from __future__ import annotations
 
@@ -33,6 +47,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import dataclasses
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -566,6 +581,9 @@ NEW_REASON_TEXT = {
     "PRE_VENTILATION_BEFORE_PRECIPITATION": "곧 비·눈 예보가 있어 미리 짧게 환기해요",
     "PRECIPITATION": "비·눈이 와서 환기를 미뤄요",
     "OUTDOOR_DATA_STALE": "바깥 공기 정보가 오래돼서 환기를 미뤄요",
+    "PREDICTION_UNAVAILABLE": "AI 예측이 아직 준비되지 않아 환기를 미뤄요",
+    "PREDICTION_NOT_CONFIRMED": "AI 예측으로는 아직 환기가 필요하지 않아요",
+    "PREDICTION_OUT_OF_RANGE": "AI가 배운 범위를 벗어난 상황이라 예측을 쓰지 않아요",
 }
 NEED_VENT_ACTIONS = {"OPEN", "KEEP_OPEN", "SCHEDULED"}
 
@@ -581,6 +599,25 @@ def parse_iso(text: str) -> float:
 
 def drop_none(d: dict) -> dict:
     return {k: v for k, v in d.items() if v is not None}
+
+
+ENVELOPE_KEYS = {"schema_version", "ts", "msg_id", "seq", "run_id"}
+
+
+def _jsonable(v):
+    """서버로 보낼 수 있는 값으로: numpy 숫자 -> 파이썬 숫자, NaN·무한대 -> None, 튜플 -> 리스트."""
+    if isinstance(v, dict):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if hasattr(v, "item") and not isinstance(v, (str, bytes)):
+        try:
+            v = v.item()
+        except (TypeError, ValueError):
+            pass
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
 
 
 def sad_reason(decision: dict) -> str:
@@ -673,21 +710,19 @@ class MessageBuilder:
     def occupancy(self, ts, count: int, direction: str | None = None, source: str = "TOF"):
         return self._msg("occupancy", ts, {"direction": direction, "count": int(count), "source": source})
 
-    # ④ prediction : 닫힌 상태 예측곡선의 300/600/900초 → 5/10/15분
+    # ④ prediction : ai.update() 의 prediction 전체 + SAD 4.2 horizons(닫힌 곡선 300/600/900초 → 5/10/15분)
+    # [수정 2026-11-25 윤호] 팀 요청으로 예측 결과(status, base_ts, curves, threshold_eta_sec, inference_ms ...)를
+    # 그대로 싣는다. 예측이 아직 준비 안 됐을 때(status != READY)도 보내서 화면이 '준비 중'을 표시할 수 있게 한다.
     def prediction(self, ts, forecast: dict, model_version: str):
+        body = {k: v for k, v in _jsonable(forecast or {}).items() if k not in ENVELOPE_KEYS}
+        body.setdefault("model_version", model_version)
         curve = (forecast.get("curves") or {}).get("closed") or {}
-        if forecast.get("status") != "READY" or not curve.get("seconds"):
-            return None
-        by_sec = dict(zip(curve["seconds"], curve["co2_ppm"]))
-        horizons = [{"min": s // 60, "co2_ppm": round(float(by_sec[s]), 1)} for s in (300, 600, 900) if s in by_sec]
-        if not horizons:
-            return None
-        return self._msg("prediction", ts, {
-            "horizons": horizons, "model_version": model_version,
-            "threshold_eta_sec": forecast.get("threshold_eta_sec"),
-            "training_source": forecast.get("training_source"),
-            "curve_status": curve.get("status"),
-        })
+        if forecast.get("status") == "READY" and curve.get("seconds"):
+            by_sec = dict(zip(curve["seconds"], curve["co2_ppm"]))
+            horizons = [{"min": s // 60, "co2_ppm": round(float(by_sec[s]), 1)} for s in (300, 600, 900) if s in by_sec]
+            if horizons:
+                body["horizons"] = horizons
+        return self._msg("prediction", ts, body)
 
     # ⑤ recommendation
     def recommendation(self, ts, decision: dict, rec_id: str | None = None, co2_ppm=None, model_version=None):
@@ -749,6 +784,14 @@ class CmdValidator:
 # ======================================================================
 # 4. VentAgent (파이 진입점)
 # ======================================================================
+AGENT_API_VERSION = 5   # 2: set_policy, 10초 안 열림·닫힘 수정 / 3: prediction 전체 전송 / 4: 예측 전용 열기
+                        # 5: 예측 전용 = 5분 뒤 예측·1분 연속 확인·측정 절대 기준 2000 (ventilation_model Policy 사용)
+
+# 예측 전용 모드에서 기존 모델이 여는 사유 중 허용하는 것 (예측 확인, 측정 절대 기준, 보호)
+CO2_OPEN_REASONS = {"VENTILATION_REQUIRED", "SPLIT_VENTILATION", "CO2_2000_PM_EXCEPTION"}
+PREDICTION_ONLY_OPEN_REASONS = CO2_OPEN_REASONS | {"PREDICTED_THRESHOLD_CROSSING", "PROTECTION_CO2"}
+# 예측 전용 모드의 판단 숫자 (2026-11-30 팀 결정): 5분 뒤 예측, 1분(6번) 연속 확인, 측정 CO2 2000 이상이면 바로
+PREDICTION_ONLY_DEFAULTS = {"decision_horizon_sec": 300, "confirm_sec": 60, "measured_open_ppm": 2000}
 MANUAL_HOLD_SEC = 600   # SAD 4.3.1: 수동 명령 후 600초 동안 자동 판단은 모터를 안 움직임
 PREDICTION_EVERY_SEC = 60
 
@@ -756,7 +799,8 @@ PREDICTION_EVERY_SEC = 60
 class VentAgent:
     def __init__(self, device_id="vent-01", model_path=None, outdoor: OutdoorClient | None = None,
                  seq=None, run_id="NONE", allow_synthetic=False, policy: Policy | None = None,
-                 extra_policy: ExtraPolicy | None = None, now=None, collect: tuple[int, int] | None = None):
+                 extra_policy: ExtraPolicy | None = None, now=None, collect: tuple[int, int] | None = None,
+                 prediction_only: bool = False):
         """collect=(닫힘초, 열림초) 이면 '학습 데이터 수집 모드': AI 판단 대신 정해진 주기로 여닫는다
         (기본 권장 (1800, 600) = 30분 닫힘 + 10분 열림, 기존 모델 합성데이터와 같은 실험 구조).
         AI 예측·추천 메시지는 그대로 계산·발행하되, 알림(alert)은 보내지 않는다."""
@@ -783,6 +827,10 @@ class VentAgent:
         self.last_auto_rec_id = None
         self.open_co2 = None        # (ts, co2) 열린 순간 → 닫힐 때 est_ach 계산
         self.last_row = None
+        self.prediction_only = False
+        self.prediction_only_params = {}
+        if prediction_only:
+            self.set_prediction_only(True)
 
     # ───────── 설정(Shadow) ─────────
     @property
@@ -796,6 +844,72 @@ class VentAgent:
         if self.outdoor:
             self.outdoor.set_scenario(scenario)
 
+    def set_policy(self, policy: Policy):
+        """[추가 2026-11-25 윤호] 실행 중 기준값 바꾸기(대시보드 Shadow 설정: 기준·목표·예외 CO2 등).
+        policy 는 Policy(...) 로 만든 것 — 값이 서로 맞지 않으면 Policy 를 만들 때 ValueError 가 난다.
+        예측·기본 판단·추가 규칙이 모두 같은 기준을 보도록 한 번에 바꾼다. 기록(history)은 유지한다."""
+        if not isinstance(policy, Policy):
+            raise TypeError("policy must be ventilation_model.Policy")
+        if self.prediction_only:   # 예측 전용 숫자는 대시보드 기준을 바꿔도 유지
+            policy = dataclasses.replace(policy, **self.prediction_only_params)
+        with self.ai._lock:
+            self.policy = policy
+            self.ai.policy = policy
+            self.ai.controller.policy = policy
+            pr = self.ai.predictor
+            pr.threshold_ppm, pr.target_ppm, pr.max_open_sec = policy.threshold_ppm, policy.target_ppm, policy.max_open_sec
+            self.rules.p = policy
+
+    def set_prediction_only(self, on: bool, **params):
+        """[추가 2026-11-25, 수정 2026-11-30 윤호] 예측 전용 열기. 켜면 창문을 '여는' 판단은
+        - AI 예측: 닫힌 상태 예측의 decision_horizon_sec(기본 300초=5분) 지점이 기준 이상인 것이
+          confirm_sec(기본 60초=10초마다 6번) 동안 끊김 없이 이어지면, 넘을 예상 시각 lead_sec(60초) 전에 연다
+        - 측정 절대 기준: 지금 CO2 >= measured_open_ppm(기본 2000)이면 예측 없이 바로 연다
+          (입김처럼 갑자기 오르면 AI가 배운 범위를 벗어나 예측을 못 쓰기 때문)
+        - 4500ppm 보호 열기, 대시보드 수동 버튼은 그대로
+        - 막음: 측정 CO2 >= 기준(threshold)만으로 여는 것, 실내 미세먼지·습도(추가 규칙), 비 예보 전 미리 열기
+        - 닫는 규칙·비·미세먼지 보류·재열기 대기·최대 600초는 그대로
+        숫자는 ventilation_model.Policy 의 decision_horizon_sec / confirm_sec / measured_open_ppm 으로 들어간다."""
+        self.prediction_only = bool(on)
+        self.prediction_only_params = {**PREDICTION_ONLY_DEFAULTS, **params} if on else {}
+        base = self.policy if on else dataclasses.replace(
+            self.policy, decision_horizon_sec=900, confirm_sec=0, measured_open_ppm=0)
+        self.set_policy(base)
+
+    def prediction_state(self, forecast):
+        """READY / OUT_OF_RANGE(학습 범위 밖) / UNAVAILABLE(준비 전·합성 모델 사용 안 함 등)"""
+        forecast = forecast or {}
+        closed = (forecast.get("curves") or {}).get("closed") or {}
+        source_ok = forecast.get("training_source") == "MEASURED" or self.ai.controller.allow_synthetic_model
+        if forecast.get("status") != "READY" or not source_ok:
+            return "UNAVAILABLE"
+        if closed.get("status") == "OUT_OF_TRAINING_RANGE":
+            return "OUT_OF_RANGE"
+        return "READY" if closed.get("status") == "READY" else "UNAVAILABLE"
+
+    def _apply_prediction_only(self, d, r, forecast):
+        reason = (d.get("reason_codes") or [""])[0]
+        state = self.prediction_state(forecast)
+        why = {"UNAVAILABLE": "PREDICTION_UNAVAILABLE", "OUT_OF_RANGE": "PREDICTION_OUT_OF_RANGE"}.get(
+            state, "PREDICTION_NOT_CONFIRMED")
+        if r.window_open:
+            return d
+        if d["action"] in ("OPEN", "SCHEDULED"):
+            if reason in PREDICTION_ONLY_OPEN_REASONS:
+                return d                           # 기존 모델이 예측 확인·측정 절대 기준·보호로 연 것
+            out = dict(d)                          # 추가 규칙(실내 PM·습도), 비 예보 전 미리 열기 -> 막음
+            out.update(action="HOLD", start_at=None, duration_sec=None, overridden_by="prediction_only",
+                       reason_codes=[why] + [c for c in d.get("reason_codes", []) if c])
+            self.rules._pending = None
+            return out
+        if d["action"] == "HOLD" and reason in ("CO2_BELOW_THRESHOLD", "MEASURED_RULE_FALLBACK"):
+            if state == "READY" and r.co2_ppm < self.policy.threshold_ppm:
+                return d                           # 예측상 아직 필요 없음 (이름 그대로)
+            out = dict(d)
+            out["reason_codes"] = [why] + [c for c in d.get("reason_codes", []) if c]
+            return out
+        return d
+
     # ───────── 10초마다 ─────────
     def step(self, sensor: dict, now: float | None = None) -> dict | None:
         """sensor: co2_ppm, pm25_ugm3, temp_c, humidity_pct, occupancy (+ quality 선택). 같은 10초 칸이면 None."""
@@ -808,6 +922,10 @@ class VentAgent:
 
         out = self.outdoor.snapshot(now) if self.outdoor else dict(
             PLACEHOLDER, outdoor_co2_ppm=OUTDOOR_CO2_PPM, outdoor_observed_at=0.0, outdoor_source="API", station=None)
+        # [수정 2026-11-25 윤호] 시나리오 모드는 관측 시각이 now 라서 telemetry ts(10초 칸 시작)보다 늦다.
+        # 그대로 보내면 학습 CSV 변환(export) 때 "outdoor_observed_at is in the future"로 그 행이 빠진다.
+        if out.get("outdoor_observed_at"):
+            out["outdoor_observed_at"] = min(out["outdoor_observed_at"], slot)
         w_open, w_changed = self._window_at(slot)
         quality = sensor.get("quality") or self._quality(sensor)
         messages.append(self.msg.telemetry(slot, sensor, out, w_open, w_changed, quality))
@@ -838,15 +956,18 @@ class VentAgent:
         decision = self.rules.apply(row, result["recommendation"], forecast,
                                     outdoor_humidity_pct=out.get("outdoor_humidity_pct"),
                                     history=list(self.ai._history))
+        if self.prediction_only:
+            decision = self._apply_prediction_only(decision, row, forecast)
 
         # ④ prediction: 1분마다 + 인원 변화 시 즉시(N1)
         occ_changed = self.last_occupancy is not None and row.occupancy_count != self.last_occupancy
         self.last_occupancy = row.occupancy_count
-        if now - self.last_prediction_at >= PREDICTION_EVERY_SEC or occ_changed:
+        # [수정 2026-11-25 윤호] now 대신 10초 칸(slot)으로 비교: 실행 시각이 몇 ms만 흔들려도 60초가 70초로 밀리던 것
+        if slot - self.last_prediction_at >= PREDICTION_EVERY_SEC or occ_changed:
             m = self.msg.prediction(slot, forecast, self.model_version)
             if m:
                 messages.append(m)
-                self.last_prediction_at = now
+                self.last_prediction_at = slot
 
         # ⑤ recommendation (+ ⑥ alert)
         messages += self._recommendation_messages(slot, decision, row)
@@ -943,8 +1064,16 @@ class VentAgent:
     def _window_at(self, slot):
         w = self.window
         if w["changed_at"] <= slot:
-            return w["open"], w["changed_at"]
-        return w["prev_open"], min(w["prev_changed_at"], slot)
+            is_open, changed = w["open"], w["changed_at"]
+        else:
+            is_open, changed = w["prev_open"], min(w["prev_changed_at"], slot)
+        # [수정 2026-11-25 윤호] 두 측정 사이(10초 안)에 열렸다 닫히면(또는 반대) 상태는 직전 기록과 같은데
+        # 바뀐 시각만 달라진다. 기존 모델은 이를 입력 오류로 거부하고, 직전 기록이 그대로 남아 있어서
+        # 그 뒤 모든 입력을 계속 거부한다(AI가 멈춤). 10초 미만의 깜빡임은 모델이 본 시각으로 맞춰 없던 일로 한다.
+        hist = self.ai._history
+        if hist and hist[-1].window_open == is_open and hist[-1].window_changed_at != changed:
+            changed = hist[-1].window_changed_at
+        return is_open, changed
 
     @staticmethod
     def _quality(s):
@@ -1245,7 +1374,8 @@ def run_main(args):
 # ======================================================================
 # 7. 시험 (네트워크 없이)
 # ======================================================================
-ORIGINAL_SHA256 = "29dde9e2560901450af1deb60dcffd15343173608fa9782622954224a8539f8f"
+ORIGINAL_SHA256 = "29dde9e2560901450af1deb60dcffd15343173608fa9782622954224a8539f8f"   # 팀원 원본
+MODEL_SHA256 = "52eb361dec0f7b2c89fabfe5bcba8c8146975e12523eeef6ea49699fff764cfc"   # 2026-11-30 수정본 (Policy 3개 추가, 기본값은 원래 동작)
 
 COMMON = {"schema_version", "ts", "msg_id", "seq", "run_id"}
 REQUIRED = {
@@ -1253,7 +1383,7 @@ REQUIRED = {
                   "outdoor_temp_c", "outdoor_source", "quality"},
     "heartbeat": {"uptime_s", "outbox_size", "model_version", "time_synced"},
     "occupancy": {"count", "source"},
-    "prediction": {"horizons", "model_version"},
+    "prediction": {"status", "model_version"},
     "recommendation": {"rec_id", "need_vent", "reason_code"},
     "alert": {"rec_id"},
     "actuator": {"state", "trigger"},
@@ -1281,8 +1411,9 @@ def validate(topic, payload):
     json.dumps(payload)
     if kind == "recommendation" and payload["need_vent"] and "duration_sec" in payload:
         assert 10 <= payload["duration_sec"] <= 600
-    if kind == "prediction":
+    if kind == "prediction" and payload["status"] == "READY":
         assert [h["min"] for h in payload["horizons"]] == [5, 10, 15]
+        assert {"base_ts", "curves", "inference_ms"} <= payload.keys()
 
 
 def make_agent(pm=12.0, temp=8.2, reh=44, pty=0, outdoor=True, now=None):
@@ -1317,8 +1448,10 @@ def selftest_main():
     t0 = (int(time.time()) // 10) * 10
     print("1) 기존 모델 파일 그대로인지")
     digest = hashlib.sha256((Path(__file__).resolve().with_name("ventilation_model.py")).read_bytes()).hexdigest()
-    check("ventilation_model.py 원본과 동일(규칙·숫자 변경 없음)", digest == ORIGINAL_SHA256)
+    check("ventilation_model.py 2026-11-30 수정본과 동일", digest == MODEL_SHA256)
     p = Policy()
+    check("추가한 판단 설정의 기본값 = 원래 동작(15분 뒤·분 단위 2번·측정값 = 기준)",
+          (p.decision_horizon_sec, p.confirm_sec, p.measured_open_ppm) == (900, 0, 0))
     check("기존 숫자 유지(1000/800/4500/600/PM35·75/ACH20)",
           (p.threshold_ppm, p.target_ppm, p.protection_on_ppm, p.max_open_sec, p.pm_split_ugm3, p.pm_close_ugm3,
            p.fallback_ach) == (1000, 800, 4500, 600, 35, 75, 20))
@@ -1466,6 +1599,106 @@ def selftest_main():
     validate(*a.heartbeat(now=t0 + 300))
     validate(*a.occupancy_event(3, "IN", now=t0))
     check("heartbeat·occupancy 형식", True)
+
+    print("7) 2026-11-25 수정분")
+    import dataclasses
+    a = make_agent(now=t0)
+    sensor = lambda i, ag: {"co2_ppm": 800 + i, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2}
+    _run(a, sensor, 5, t0)
+    a.on_actuator("OPEN", "MANUAL", now=t0 + 43)
+    a.on_actuator("CLOSED", "MANUAL", now=t0 + 46)          # 10초 안에 열었다 닫기
+    outs = _run(a, lambda i, ag: sensor(i + 5, ag), 4, t0 + 50)
+    reasons = [o["decision"]["reason_codes"][0] for o in outs]
+    check("10초 안에 열었다 닫아도 AI가 멈추지 않음", "INVALID_SENSOR_INPUT" not in reasons, str(reasons))
+
+    a = make_agent(now=t0)
+    _run(a, lambda i, ag: {"co2_ppm": 1200, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2}, 2, t0,
+         act=False)   # 기준 1000이면 1200에서 열자고 함(창문은 그대로 둠)
+    a.set_policy(dataclasses.replace(Policy(), threshold_ppm=1500, target_ppm=1000, pre_vent_min_ppm=1000))
+    outs = _run(a, lambda i, ag: {"co2_ppm": 1200, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2},
+                2, t0 + 20, act=False)
+    check("set_policy: 기준 1500이면 CO2 1200에서 열지 않음", outs[-1]["decision"]["action"] == "HOLD",
+          str(outs[-1]["decision"]["reason_codes"]))
+    check("set_policy: 예측·판단·추가 규칙이 같은 기준",
+          a.ai.controller.policy.threshold_ppm == a.ai.predictor.threshold_ppm == a.rules.p.threshold_ppm == 1500)
+    try:
+        a.set_policy(dataclasses.replace(Policy(), threshold_ppm=3500))
+        bad = False
+    except ValueError:
+        bad = True
+    check("잘못된 기준(3500)은 Policy 만들 때 거부", bad)
+
+    a = make_agent(now=t0)
+    a.set_scenario({"pm25": 20, "temp": 5})
+    out = a.step({"co2_ppm": 800, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2}, now=t0 + 1.5)
+    tele = out["messages"][0][1]
+    check("시나리오 모드 telemetry 관측 시각 <= ts", parse_iso(tele["outdoor_observed_at"]) <= parse_iso(tele["ts"]))
+
+    log = []
+    a = make_agent(now=t0)
+    _run(a, lambda i, ag: {"co2_ppm": 700 + 4 * i, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2},
+         40, t0, log=log)
+    preds = [p for t, p in log if t.endswith("/prediction")]
+    check("prediction: 준비 전에도 status 와 함께 보냄", preds and preds[0]["status"] != "READY", preds[0].get("status"))
+    ready = [p for p in preds if p["status"] == "READY"]
+    check("prediction: READY 면 예측 전체(curves 닫힘·열림, base_ts, inference_ms) + horizons",
+          ready and {"closed", "open"} <= ready[-1]["curves"].keys() and len(ready[-1]["horizons"]) == 3)
+    check("prediction: 앞부분 5개(schema_version, ts, msg_id, seq, run_id) 포함",
+          all(ENVELOPE_KEYS <= p.keys() for p in preds) and len({p["seq"] for p in preds}) == len(preds))
+
+    print("8) 예측 전용 열기 (5분 뒤 예측·1분 연속·측정 2000)")
+    def flat(v, pm=10):
+        return lambda i, ag: {"co2_ppm": v, "pm25_ugm3": pm, "temp_c": 22, "humidity_pct": 45, "occupancy": 2}
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    check("예측 전용 숫자 적용(300초·60초·2000)", (a.policy.decision_horizon_sec, a.policy.confirm_sec,
+          a.policy.measured_open_ppm) == (300, 60, 2000) and a.ai.controller.policy is a.policy)
+    outs = _run(a, flat(1600), 3, t0)
+    check("예측 전용: 측정 CO2가 기준(1000) 이상·2000 미만이면 예측 전엔 열지 않음",
+          all(o["decision"]["action"] == "HOLD" and o["command"] is None for o in outs)
+          and outs[-1]["decision"]["reason_codes"][0] == "PREDICTION_UNAVAILABLE")
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    outs = _run(a, flat(2100), 2, t0)
+    check("예측 전용: 측정 CO2 2000 이상이면 예측 없이도 엶", outs[0]["command"] and outs[0]["command"]["action"] == "OPEN",
+          str(outs[0]["decision"]["reason_codes"]))
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    first = None
+    for i in range(80):
+        co2 = 700 + 4 * i
+        out = a.step({"co2_ppm": co2, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45, "occupancy": 2}, now=t0 + 10 * i)
+        d = out["decision"]
+        if d["action"] in ("SCHEDULED", "OPEN"):
+            first = (i, co2, d)
+            break
+    check("예측 전용: 5분 뒤 예측이 1분(6번) 연속 기준 이상일 때 처음 예약·열기",
+          first is not None and first[2].get("confirmation_count", 0) >= 6 and first[1] < a.policy.threshold_ppm,
+          str(first and (first[1], first[2]["action"], first[2].get("confirmation_count"))))
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    outs = _run(a, lambda i, ag: {"co2_ppm": 700 + 25 * i, "pm25_ugm3": 10, "temp_c": 22, "humidity_pct": 45,
+                                  "occupancy": 2}, 33, t0, act=False)
+    check("예측 전용: 1분에 150ppm씩 오르면 학습 범위 밖 -> PREDICTION_OUT_OF_RANGE",
+          outs[-1]["decision"]["reason_codes"][0] == "PREDICTION_OUT_OF_RANGE", str(outs[-1]["decision"]["reason_codes"]))
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    a.set_policy(dataclasses.replace(Policy(), threshold_ppm=1500, target_ppm=800, pre_vent_min_ppm=800))
+    check("예측 전용: 대시보드 기준을 바꿔도 5분·1분·2000 유지",
+          (a.policy.threshold_ppm, a.policy.decision_horizon_sec, a.policy.measured_open_ppm) == (1500, 300, 2000))
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    outs = _run(a, flat(600, pm=60), 3, t0)
+    check("예측 전용: 실내 미세먼지 규칙으로는 열지 않음", all(o["command"] is None for o in outs),
+          str([o["decision"]["reason_codes"] for o in outs]))
+    a = make_agent(now=t0)
+    a.set_prediction_only(True)
+    outs = _run(a, flat(4600), 1, t0)
+    check("예측 전용: 4500ppm 보호 열기는 그대로", outs[0]["decision"]["reason_codes"][0] == "PROTECTION_CO2"
+          and outs[0]["command"] and outs[0]["command"]["action"] == "OPEN")
+    a.set_prediction_only(False)
+    check("예측 전용 끄면 원래 숫자(900·0·0)로", (a.policy.decision_horizon_sec, a.policy.confirm_sec,
+          a.policy.measured_open_ppm) == (900, 0, 0))
 
     print(f"\n전부 통과: {len(passed)}개")
     return 0

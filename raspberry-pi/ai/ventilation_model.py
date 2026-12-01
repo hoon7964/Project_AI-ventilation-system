@@ -552,6 +552,10 @@ class Policy:
     pre_vent_window_sec: int = 3600  # 예보 시각 1시간 전부터
     pre_vent_open_sec: int = 120     # 한 번, 짧게
     pre_vent_min_ppm: float = 800    # 실내 CO2가 이 값보다 높을 때만
+    # [추가 2026-11-30 윤호] 판단 방식 조정. 기본값은 원래 동작과 같다.
+    decision_horizon_sec: int = 900  # 예측 판단에 쓰는 닫힌 곡선 지점(초). 900 = 15분 뒤 (원래)
+    confirm_sec: int = 0             # 0 = 원래 방식(1분마다 확인해 2번 연속). 60 = 10초마다 확인해 1분(6번) 연속
+    measured_open_ppm: float = 0     # 0 = 원래 방식(측정 CO2 >= threshold_ppm 이면 엶). 숫자 = 측정값으로 여는 절대 기준
 
     def __post_init__(self):
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
@@ -573,6 +577,21 @@ class Policy:
             raise ValueError("invalid timing limits")
         if self.fallback_ach <= 0 or self.fallback_source_ppm_sec < 0:
             raise ValueError("invalid physical fallback settings")
+        if self.decision_horizon_sec not in HORIZONS["closed"]:
+            raise ValueError(f"decision_horizon_sec must be one of {HORIZONS['closed']}")
+        if self.confirm_sec != 0 and not 10 <= self.confirm_sec <= 600:
+            raise ValueError("confirm_sec must be 0 or 10..600")
+        if self.measured_open_ppm != 0 and not 250 < self.measured_open_ppm <= self.protection_on_ppm:
+            raise ValueError("measured_open_ppm must be 0 or within (250, protection_on_ppm]")
+
+def horizon_ppm(curve, horizon_sec):
+    """닫힌 곡선에서 horizon_sec 지점의 예측값 (없으면 그 이전 마지막 지점). 900이면 원래처럼 마지막 값."""
+    seconds, values = curve["seconds"], curve["co2_ppm"]
+    if horizon_sec in seconds:
+        return values[seconds.index(horizon_sec)]
+    before = [v for t, v in zip(seconds, values) if t <= horizon_sec]
+    return before[-1] if before else values[0]
+
 
 def physics_duration(co2, outside, target=800, ach=20, source_ppm_sec=0):
     if ach <= 0 or source_ppm_sec < 0:
@@ -591,6 +610,8 @@ class Controller:
         self.protection = False
         self.streak = 0
         self.last_minute = None
+        self.high_since = None   # [추가 2026-11-30] confirm_sec 방식: 예측이 기준 이상이 된 첫 측정 시각
+        self.high_last = None    # [추가 2026-11-30] 예측이 기준 이상이었던 마지막 측정 시각
         self.open_deadline = None
         self.open_origin = None
         self.pending_duration = None
@@ -640,14 +661,26 @@ class Controller:
         ready = forecast.get("status") == "READY" and source_ok
         closed_ready = ready and curves.get("closed", {}).get("status") == "READY"
         opened_ready = ready and curves.get("open", {}).get("status") == "READY"
-        high_prediction = closed_ready and curves["closed"]["co2_ppm"][-1] >= p.threshold_ppm
-        minute = int(r.timestamp // 60)
-        if minute != self.last_minute:
-            adjacent = self.last_minute is not None and minute == self.last_minute + 1
-            self.streak = ((self.streak + 1) if adjacent else 1) if high_prediction else 0
-            self.last_minute = minute
-        elif not high_prediction:
-            self.streak = 0
+        high_prediction = closed_ready and horizon_ppm(curves["closed"], p.decision_horizon_sec) >= p.threshold_ppm
+        if p.confirm_sec:
+            # [추가 2026-11-30] 10초마다 확인: 예측이 confirm_sec 동안 끊김 없이 기준 이상이면 확인
+            if not high_prediction:
+                self.high_since, self.high_last, self.streak = None, None, 0
+            else:
+                if self.high_last is None or r.timestamp - self.high_last > SAMPLE_SECONDS + .01:
+                    self.high_since = r.timestamp      # 처음이거나 중간에 끊김 -> 다시 셈
+                self.high_last = r.timestamp
+                self.streak = int(round((r.timestamp - self.high_since) / SAMPLE_SECONDS)) + 1
+            confirmed = self.streak >= max(1, round(p.confirm_sec / SAMPLE_SECONDS))
+        else:
+            minute = int(r.timestamp // 60)
+            if minute != self.last_minute:
+                adjacent = self.last_minute is not None and minute == self.last_minute + 1
+                self.streak = ((self.streak + 1) if adjacent else 1) if high_prediction else 0
+                self.last_minute = minute
+            elif not high_prediction:
+                self.streak = 0
+            confirmed = self.streak >= 2
         if r.window_open and r.co2_ppm <= p.target_ppm:
             return self._result("CLOSE", "TARGET_REACHED", r)
         outdoor_fresh = r.timestamp - r.outdoor_observed_at <= 7200
@@ -677,7 +710,8 @@ class Controller:
             self.pending_duration, self.pending_at = p.max_open_sec, r.timestamp
             return self._result("OPEN", "PROTECTION_CO2", r, duration_sec=p.max_open_sec,
                                 start_at=iso(r.timestamp), target_ppm=p.protection_off_ppm)
-        need = r.window_open or r.co2_ppm >= p.threshold_ppm or self.streak >= 2
+        measured_level = p.measured_open_ppm or p.threshold_ppm
+        need = r.window_open or r.co2_ppm >= measured_level or confirmed
         # ④ 1시간 안에 비·눈 예보: 지금 날씨가 괜찮고 CO2가 조금이라도 높으면 미리 한 번 짧게 연다.
         # "한 번": 예보 1시간 구간이 시작된 뒤 창문을 연 적이 없을 때만(window_changed_at으로 판단).
         if (not need and not r.window_open and outdoor_fresh and r.precip_forecast_at is not None
@@ -696,7 +730,7 @@ class Controller:
         if not outdoor_fresh:
             return self._result("CLOSE" if r.window_open else "HOLD", "OUTDOOR_DATA_STALE", r)
         # Scheduled duration is intentionally null until opening is actually due.
-        if not r.window_open and r.co2_ppm < p.threshold_ppm and self.streak >= 2:
+        if not r.window_open and r.co2_ppm < p.threshold_ppm and confirmed:
             eta = forecast.get("threshold_eta_sec")
             if eta is None:
                 return self._result("HOLD", "NO_THRESHOLD_CROSSING", r)
@@ -1109,6 +1143,8 @@ class VentilationAI:
     def _reset_prediction_confirmation(self):
         self.controller.streak = 0
         self.controller.last_minute = None
+        self.controller.high_since = None
+        self.controller.high_last = None
         self.controller.last_ts = None
         self.controller.last_decision = None
         self._last_result = None
